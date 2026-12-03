@@ -1,0 +1,36 @@
+# The pinned upstream checkout has its own Git history.
+/gow-psp-recomp/
+/ProjectBifrost/
+
+# Disc images and executables extracted from them.
+*.[iI][sS][oO]
+*.[cC][sS][oO]
+*.[cC][hH][dD]
+*.[pP][bB][pP]
+*.[pP][rR][xX]
+*_[eE][bB][oO][oO][tT].*
+[eE][bB][oO][oO][tT]*
+
+# Keep all generated and extracted game data in these directories.
+build/
+gen/
+generated/
+game-data/
+extracted/
+PSP_GAME/
+re/dumps/
+re/ghidra/
+GoW_PSP_data/
+image.bin
+
+# Local diagnostics and Python caches.
+r36s-probe.txt
+__pycache__/
+.venv/
+/porting_plan.md
+prepared/
+cache/
+gamedata/
+*.part
+probe.log
+framebuffer.log
