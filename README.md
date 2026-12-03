@@ -6,7 +6,7 @@
 
 An experimental native ARM64 handheld port of the God of War PSP recompilation for the R36S running dArkOS. The first target is the US ISO of Chains of Olympus (`UCUS98653`).
 
-**Not an official PortMaster port.** Project Bifrost is independent. It is not affiliated with, endorsed by, or distributed through PortMaster. It uses PortMaster's launcher conventions and controller mapping via `control.txt` to start from the handheld's **Ports** menu. Please report Project Bifrost problems in [this repository's issue tracker](https://github.com/AeolusUX/ProjectBifrost/issues).
+>**Not an official PortMaster port.** Project Bifrost is independent. It is not affiliated with, endorsed by, or distributed through PortMaster. It uses PortMaster's launcher conventions and controller mapping via >`control.txt` to start from the handheld's **Ports** menu. Please report Project Bifrost problems in [this repository's issue tracker](https://github.com/AeolusUX/ProjectBifrost/issues).
 
 The project uses the pinned [gow-psp-recomp v1.6.0 source](https://github.com/DrummingBird1/gow-psp-recomp/tree/0eef207548ad1c4c537d79dd8ad0e6de3b6d280b). On the tested dArkOS4Clone build, the Mali-G31 passed GLES 3.2 presentation and framebuffer tests. The ARM64 disc tool built on the handheld and validated the ISO. The game runtime is still in development.
 
