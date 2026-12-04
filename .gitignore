@@ -34,3 +34,5 @@ gamedata/
 *.part
 probe.log
 framebuffer.log
+runtime-check.log
+ge-gles.log
