@@ -15,14 +15,9 @@
 
 enum { WIDTH = 480, HEIGHT = 272, STRIDE = 512, FB = 0x04000000, SOURCE = 0x04100000,
        COLOR565 = 0x04090000,
-       LIST = 0x08804000, VERTICES = 0x08805000, TILE = 0x08806000, TILE_SIZE = 16 };
+       LIST = 0x08804800, VERTICES = 0x08805000, TILE = 0x08806000, TILE_SIZE = 16 };
 enum { PATCH_X = 350, PATCH_Y = 85, PATCH_W = 24, PATCH_H = 12, PATCH_SHIFT = 8,
        PATCH_DROP = 4, PITCH = STRIDE * 4 };
-const char *const RT_GAME_ID = "BIFROST";
-const char *const RT_MODULE_NAME = "GeSmoke";
-const uint32_t RT_IMAGE_BASE = LIST, RT_IMAGE_SIZE = 0, RT_ENTRY = LIST, RT_GP = 0;
-const RtFuncEntry rt_funcs[] = {{0, NULL}};
-const size_t rt_funcs_count = 0;
 static BifrostTargets targets;
 static BifrostTarget scratch;
 static GLuint buffer, tile_texture;
@@ -32,12 +27,26 @@ static int tile_w, tile_h;
 static unsigned draws, uploads, textured_draws, feedback_draws, snapshots, stencil_draws;
 static unsigned vram_uploads, vram_reads, multirow_reads, horizontal_transfers, vertical_transfers;
 static unsigned packed_draws[3], packed_samples[3];
+static unsigned guest_submissions;
 static int transfer_pending;
 static bool unsupported, reference_only;
 static SDL_Rect stencil_dirty;
 static BifrostRect feedback_sample;
 static unsigned feedback_snapshot_pixels;
 static Uint64 upload_ns, readback_ns, copy_ns, snapshot_ns, stencil_submit_ns, finish_ns;
+
+static void submit_guest_list(void)
+{
+    RtCtx guest = {0};
+    guest.r[4] = LIST;
+    guest.r[31] = 0x09900000;
+    rt_call(&guest, RT_ENTRY);
+    ++guest_submissions;
+    if (guest.r[2] != guest_submissions) {
+        fprintf(stderr, "guest enqueue returned %u, expected %u\n", guest.r[2], guest_submissions);
+        unsupported = true;
+    }
+}
 
 int __wrap_rt_gpu_texture_resident(uint64_t key)
 {
@@ -355,7 +364,7 @@ static void stencil_sprite(SDL_Rect area, uint32_t color, unsigned compare, unsi
     };
     memcpy(rt_ptr(VERTICES), sprite, sizeof sprite);
     memcpy(rt_ptr(LIST), list, sizeof list);
-    rt_ge_run(LIST, 0);
+    submit_guest_list();
 }
 
 static void draw_sprite(uint32_t address, int pitch, int log_size, int format, SDL_Rect screen, SDL_Rect uv)
@@ -383,7 +392,7 @@ static void draw_sprite(uint32_t address, int pitch, int log_size, int format, S
     };
     memcpy(rt_ptr(VERTICES), sprite, sizeof sprite);
     memcpy(rt_ptr(LIST), list, sizeof list);
-    rt_ge_run(LIST, 0);
+    submit_guest_list();
 }
 
 static void write_packed(SDL_Rect area, int format, uint32_t color)
@@ -401,7 +410,7 @@ static void write_packed(SDL_Rect area, int format, uint32_t color)
     };
     memcpy(rt_ptr(VERTICES), sprite, sizeof sprite);
     memcpy(rt_ptr(LIST), list, sizeof list);
-    rt_ge_run(LIST, 0);
+    submit_guest_list();
 }
 
 static void copy_overlapping_patch(bool vertical)
@@ -417,7 +426,7 @@ static void copy_overlapping_patch(bool vertical)
         GE_WORD(GE_CMD_TRANSFERSTART, 1), GE_WORD(GE_CMD_END, 0),
     };
     memcpy(rt_ptr(LIST), list, sizeof list);
-    rt_ge_run(LIST, 0);
+    submit_guest_list();
 }
 
 static void check_guest_read(int x, int y, int words)
@@ -442,7 +451,25 @@ static void check_guest_read(int x, int y, int words)
     memcpy(guest, expected, bytes);
 }
 
-static void run_guest_list(void)
+static void reset_scene(void)
+{
+    memset(rt_ptr(FB), 0, PITCH * HEIGHT);
+    memset(rt_ptr(SOURCE), 0, PITCH * HEIGHT);
+    memset(rt_ptr(COLOR565), 0, STRIDE * 2 * HEIGHT);
+    stencil_dirty = (SDL_Rect){0};
+    if (reference_only) return;
+
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glStencilMask(0xff);
+    for (unsigned i = 0; i < targets.count; ++i) {
+        const BifrostTarget *target = &targets.entries[i];
+        glBindFramebuffer(GL_FRAMEBUFFER, target->framebuffer);
+        glClear(GL_COLOR_BUFFER_BIT | (target->desc.has_stencil ? GL_STENCIL_BUFFER_BIT : 0));
+    }
+}
+
+static void run_guest_list(bool check_readbacks)
 {
     struct { uint32_t rgba; float x, y, z; } const triangle[] = {
         {0xff3050e0, 48, 40, 0}, {0xff3050e0, 400, 64, 0}, {0xff3050e0, 82, 228, 0}
@@ -452,27 +479,31 @@ static void run_guest_list(void)
         GE_WORD(GE_CMD_VERTEXTYPE, (1 << 23) | (7 << 2) | (3 << 7)),
         GE_WORD(GE_CMD_FRAMEBUFPTR, SOURCE & 0x1ffff0), GE_WORD(GE_CMD_FRAMEBUFWIDTH, STRIDE),
         GE_WORD(GE_CMD_FRAMEBUFPIXFORMAT, 3),
+        GE_WORD(GE_CMD_TEXTUREMAPENABLE, 0), GE_WORD(GE_CMD_STENCILTESTENABLE, 0),
+        GE_WORD(GE_CMD_ALPHATESTENABLE, 0), GE_WORD(GE_CMD_CLEARMODE, 0),
+        GE_WORD(GE_CMD_MASKALPHA, 0),
         GE_WORD(GE_CMD_SCISSOR1, (64 << 10) | 96), GE_WORD(GE_CMD_SCISSOR2, (215 << 10) | 319),
         GE_WORD(GE_CMD_PRIM, (3 << 16) | 3), GE_WORD(GE_CMD_END, 0),
     };
-    rt_mem_init();
     memcpy(rt_ptr(VERTICES), triangle, sizeof triangle);
     memcpy(rt_ptr(LIST), list, sizeof list);
     rt_ge_set_renderer(1, 1);
-    rt_ge_run(LIST, 0);
-    check_guest_read(150, 100, 8);
+    submit_guest_list();
+    if (check_readbacks) check_guest_read(150, 100, 8);
     for (int y = 0; y < PATCH_H; ++y)
         for (int x = 0; x < PATCH_W; ++x)
             rt_w32(SOURCE + PITCH*(PATCH_Y+y) + 4*(PATCH_X+x),
                    y < PATCH_H/2 ? (x/8 == 1 ? 0x0018c8f0 : 0x00d040c0) : 0x0040c030);
     rt_ge_cpu_wrote(SOURCE + PITCH*PATCH_Y + 4*PATCH_X, PITCH, PATCH_W, PATCH_H, 4);
-    check_guest_read(PATCH_X+2, PATCH_Y+1, 8);
+    if (check_readbacks) check_guest_read(PATCH_X+2, PATCH_Y+1, 8);
     copy_overlapping_patch(false);
     copy_overlapping_patch(true);
-    check_guest_read(PATCH_X+PATCH_SHIFT+16, PATCH_Y+PATCH_H+PATCH_DROP-1, 8);
-    for (int x = WIDTH; x < STRIDE; ++x)
-        rt_w32(SOURCE + PITCH*PATCH_Y + 4*x, 0x5c000000u | (uint32_t)x);
-    check_guest_read(WIDTH-5, PATCH_Y, STRIDE-(WIDTH-5)+PATCH_X+PATCH_W+PATCH_SHIFT);
+    if (check_readbacks) {
+        check_guest_read(PATCH_X+PATCH_SHIFT+16, PATCH_Y+PATCH_H+PATCH_DROP-1, 8);
+        for (int x = WIDTH; x < STRIDE; ++x)
+            rt_w32(SOURCE + PITCH*PATCH_Y + 4*x, 0x5c000000u | (uint32_t)x);
+        check_guest_read(WIDTH-5, PATCH_Y, STRIDE-(WIDTH-5)+PATCH_X+PATCH_W+PATCH_SHIFT);
+    }
     SDL_Rect full = {0, 0, WIDTH, HEIGHT};
     draw_sprite(SOURCE, STRIDE, 9, 3, full, full);
     for (int y = 0; y < TILE_SIZE; ++y)
@@ -502,6 +533,7 @@ static void run_guest_list(void)
 
 static bool expected_draws(void)
 {
+    printf("guest_ge_submissions=%u\n", guest_submissions);
     printf("ge_draws=%u guest_texture_uploads=%u textured_draws=%u distinct_target_draws=%u same_target_draws=%u\n",
            draws, uploads, textured_draws, feedback_draws, snapshots);
     printf("stencil_draws=%u\n", stencil_draws);
@@ -512,7 +544,7 @@ static bool expected_draws(void)
     printf("packed_draws_565_5551_4444=%u,%u,%u packed_samples=%u,%u,%u\n",
            packed_draws[0], packed_draws[1], packed_draws[2],
            packed_samples[0], packed_samples[1], packed_samples[2]);
-    return !unsupported && draws == 16 && uploads == 1 && textured_draws == 1 &&
+    return !unsupported && guest_submissions == 18 && draws == 16 && uploads == 1 && textured_draws == 1 &&
            feedback_draws == 1 && snapshots == 2 && feedback_snapshot_pixels == 2*67*51 &&
            stencil_draws == 3 &&
            stencil_dirty.x == 280 && stencil_dirty.y == 140 &&
@@ -704,8 +736,12 @@ static bool measure_cross_row_readback(void)
     return true;
 }
 
-static bool present_scene(SDL_Window *window, GLuint fbo)
+static bool present_paced_pass(SDL_Window *window, const BifrostTarget *display, Uint64 refresh_pair_ns)
 {
+    enum { WARMUP = 12, SAMPLES = 120, RATE = 30 };
+    const Uint64 ns_per_second = 1000000000;
+    const Uint64 render_lead_ns = 14000000;
+    const GLuint fbo = display->framebuffer;
     int window_width, window_height;
     if (!SDL_GetWindowSizeInPixels(window, &window_width, &window_height)) return false;
     int w = window_width, h = w * HEIGHT / WIDTH;
@@ -713,17 +749,36 @@ static bool present_scene(SDL_Window *window, GLuint fbo)
     if (w <= 0 || h <= 0) return false;
     int left = (window_width-w)/2, bottom = (window_height-h)/2;
     int x = left + 150*w/WIDTH, y = bottom + (HEIGHT-1-100)*h/HEIGHT;
-    unsigned frames = 0;
+    const unsigned initial_submissions = guest_submissions;
+    const unsigned initial_draws = draws;
     bool window_pixel_ok = false;
-    Uint64 end = SDL_GetTicks() + 6000;
-    do {
+    Uint64 ready_ns[SAMPLES], interval_ns[SAMPLES], swap_call_ns[SAMPLES];
+    Uint64 elapsed_ns = 0;
+    Uint64 previous_swap = 0;
+    unsigned over_budget = 0;
+    const Uint64 epoch = SDL_GetTicksNS();
+    for (unsigned frame = 0; frame < WARMUP + SAMPLES; ++frame) {
+        // Start before the second expected refresh after the previous swap.
+        // Re-anchor each frame so the timer cannot drift away from scanout.
+        const Uint64 scheduled = refresh_pair_ns && frame
+            ? previous_swap + refresh_pair_ns - render_lead_ns
+            : epoch + frame * ns_per_second / RATE;
+        const Uint64 now = SDL_GetTicksNS();
+        if (now < scheduled) SDL_DelayPrecise(scheduled - now);
+        const Uint64 render_start = SDL_GetTicksNS();
         SDL_PumpEvents();
+        reset_scene();
+        run_guest_list(false);
+        if (unsupported) return false;
+        mirror_stencil_alpha(display, &stencil_dirty);
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
         glClear(GL_COLOR_BUFFER_BIT);
         glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
         glBlitFramebuffer(0, 0, WIDTH, HEIGHT, left, bottom, left+w, bottom+h,
                           GL_COLOR_BUFFER_BIT, GL_NEAREST);
-        if (!frames) {
+        glFinish();
+        const Uint64 ready = SDL_GetTicksNS();
+        if (!frame) {
             unsigned char pixel[4] = {0};
             glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
             glReadPixels(x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
@@ -731,15 +786,101 @@ static bool present_scene(SDL_Window *window, GLuint fbo)
                               abs(pixel[2]-48) <= 8;
             printf("window_pixel=%u,%u,%u expected=224,80,48\n", pixel[0], pixel[1], pixel[2]);
         }
+        const Uint64 swap_start = SDL_GetTicksNS();
         if (!SDL_GL_SwapWindow(window)) {
             fprintf(stderr, "GLES swap: %s\n", SDL_GetError());
             return false;
         }
-        ++frames;
-        SDL_Delay(30);
-    } while (SDL_GetTicks() < end);
-    printf("window_frames=%u window_pixel_check=%s\n", frames, window_pixel_ok ? "PASS" : "FAIL");
-    return frames > 1 && window_pixel_ok;
+        const Uint64 swapped = SDL_GetTicksNS();
+        if (frame >= WARMUP) {
+            ready_ns[frame-WARMUP] = ready - render_start;
+            interval_ns[frame-WARMUP] = swapped - previous_swap;
+            swap_call_ns[frame-WARMUP] = swapped - swap_start;
+            elapsed_ns += swapped - previous_swap;
+            over_budget += swapped - previous_swap > ns_per_second / RATE;
+        }
+        previous_swap = swapped;
+    }
+    qsort(ready_ns, SAMPLES, sizeof *ready_ns, compare_ticks);
+    qsort(interval_ns, SAMPLES, sizeof *interval_ns, compare_ticks);
+    qsort(swap_call_ns, SAMPLES, sizeof *swap_call_ns, compare_ticks);
+    enum { P95 = (SAMPLES*95+99)/100-1, P99 = (SAMPLES*99+99)/100-1 };
+    printf("paced_mode=%s paced_scene=full paced_frames=%d warmup_frames=%d measured_hz=%.3f intervals_over_budget=%u "
+           "render_gpu_p95_ms=%.3f render_gpu_p99_ms=%.3f "
+           "swap_interval_median_ms=%.3f swap_interval_p95_ms=%.3f swap_interval_p99_ms=%.3f "
+           "swap_call_p95_ms=%.3f\n",
+           refresh_pair_ns ? "refresh_anchored" : "fixed_30hz",
+           SAMPLES, WARMUP, (double)SAMPLES*ns_per_second/elapsed_ns, over_budget,
+           ready_ns[P95]/1e6, ready_ns[P99]/1e6,
+           (interval_ns[SAMPLES/2-1]+interval_ns[SAMPLES/2])/2e6,
+           interval_ns[P95]/1e6, interval_ns[P99]/1e6, swap_call_ns[P95]/1e6);
+
+    const unsigned submitted = guest_submissions - initial_submissions;
+    const unsigned rendered = draws - initial_draws;
+    const bool frame_ok = compare(display);
+    printf("window_frames=%d window_pixel_check=%s paced_guest_lists=%u paced_draws=%u paced_final_frame=%s\n",
+           WARMUP + SAMPLES, window_pixel_ok ? "PASS" : "FAIL", submitted, rendered,
+           frame_ok ? "PASS" : "FAIL");
+    return window_pixel_ok && frame_ok && submitted == 18*(WARMUP+SAMPLES) &&
+           rendered == 16*(WARMUP+SAMPLES);
+}
+
+static double display_refresh_hz(const SDL_DisplayMode *mode)
+{
+    if (!mode) return 0.0;
+    if (mode->refresh_rate_numerator > 0 && mode->refresh_rate_denominator > 0)
+        return (double)mode->refresh_rate_numerator / mode->refresh_rate_denominator;
+    return mode->refresh_rate;
+}
+
+static bool request_60hz_mode(SDL_Window *window)
+{
+    const SDL_DisplayID display = SDL_GetDisplayForWindow(window);
+    const SDL_DisplayMode *desktop = SDL_GetDesktopDisplayMode(display);
+    if (!desktop) return false;
+    printf("probe_desktop_mode=%dx%d refresh_hz=%.4f\n",
+           desktop->w, desktop->h, display_refresh_hz(desktop));
+    int count = 0;
+    SDL_DisplayMode **modes = SDL_GetFullscreenDisplayModes(display, &count);
+    if (!modes) return false;
+    const SDL_DisplayMode *selected = NULL;
+    double best_delta = 2.0;
+    for (int i = 0; i < count; ++i) {
+        const SDL_DisplayMode *mode = modes[i];
+        const double refresh = display_refresh_hz(mode);
+        const double delta = fabs(refresh - 60.0);
+        printf("probe_available_mode=%dx%d refresh_hz=%.4f\n", mode->w, mode->h, refresh);
+        if (mode->w == desktop->w && mode->h == desktop->h && delta < best_delta) {
+            selected = mode;
+            best_delta = delta;
+        }
+    }
+    bool ok = true;
+    if (selected) {
+        printf("probe_requested_mode=%dx%d refresh_hz=%.4f\n",
+               selected->w, selected->h, display_refresh_hz(selected));
+        ok = SDL_SetWindowFullscreenMode(window, selected) && SDL_SyncWindow(window);
+    } else {
+        printf("probe_requested_mode=desktop reason=no_matching_60hz_mode\n");
+    }
+    SDL_free(modes);
+    return ok;
+}
+
+static bool present_scene(SDL_Window *window, const BifrostTarget *display)
+{
+    int swap_interval = -1;
+    if (!SDL_GL_SetSwapInterval(1))
+        printf("paced_vsync_request=%s\n", SDL_GetError());
+    const bool swap_interval_known = SDL_GL_GetSwapInterval(&swap_interval);
+    const double refresh = display_refresh_hz(SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(window)));
+    printf("paced_swap_interval=%d known=%s display_refresh_hz=%.4f\n",
+           swap_interval, swap_interval_known ? "yes" : "no", refresh);
+    if (!swap_interval_known || swap_interval != 1 || refresh < 55.0 || refresh > 65.0) {
+        printf("refresh_anchored=skipped requires_vsync_and_approximately_60hz\n");
+        return present_paced_pass(window, display, 0);
+    }
+    return present_paced_pass(window, display, (Uint64)(2000000000.0 / refresh + 0.5));
 }
 
 static bool verify_target_lookup(void)
@@ -773,7 +914,9 @@ int main(int argc, char **argv)
     if (!verify_target_lookup()) return 1;
     if (argc == 2 && !strcmp(argv[1], "--reference-only")) {
         reference_only = true;
-        run_guest_list();
+        rt_mem_init();
+        rt_hle_init(RT_HLE_BOOT, 0, 0);
+        run_guest_list(true);
         bool ok = expected_draws() && rt_ptr(FB+4*(STRIDE*100+150))[0] == 0xe0
                   && rt_ptr(FB+4*(STRIDE*100+80))[0] == 0
                   && rt_ptr(FB+4*(STRIDE*200+260))[0] == 0
@@ -795,6 +938,14 @@ int main(int argc, char **argv)
                                           rt_ptr(FB+PITCH*240+4*160), rt_ptr(FB+PITCH*240+4*220))
                   && stencil_samples(rt_ptr(FB+4*(STRIDE*170+300)), rt_ptr(FB+4*(STRIDE*170+340)));
         printf("ge_software_reference=%s ge_draws=%u\n", ok ? "PASS" : "FAIL", draws);
+        if (!ok) return 1;
+        static uint8_t first_frame[PITCH * HEIGHT];
+        memcpy(first_frame, rt_ptr(FB), sizeof first_frame);
+        reset_scene();
+        run_guest_list(false);
+        ok = !unsupported && guest_submissions == 36 && draws == 32 && vram_reads == 4 &&
+             !memcmp(first_frame, rt_ptr(FB), sizeof first_frame);
+        printf("ge_software_replay=%s ge_draws=%u\n", ok ? "PASS" : "FAIL", draws);
         return ok ? 0 : 1;
     }
     if (argc != 1) return 2;
@@ -804,8 +955,13 @@ int main(int argc, char **argv)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     SDL_Window *window = SDL_CreateWindow("Bifrost GE to GLES Probe", WIDTH, HEIGHT,
                                           SDL_WINDOW_FULLSCREEN | SDL_WINDOW_OPENGL);
-    SDL_GLContext context = window ? SDL_GL_CreateContext(window) : NULL;
-    if (!context) { fprintf(stderr, "%s\n", SDL_GetError()); SDL_Quit(); return 1; }
+    SDL_GLContext context = window && request_60hz_mode(window) ? SDL_GL_CreateContext(window) : NULL;
+    if (!context) {
+        fprintf(stderr, "GLES window, display mode or context: %s\n", SDL_GetError());
+        if (window) SDL_DestroyWindow(window);
+        SDL_Quit();
+        return 1;
+    }
     printf("video_driver=%s gl_renderer=%s\n", SDL_GetCurrentVideoDriver(), glGetString(GL_RENDERER));
     GLuint vao;
     targets.use_gles = true;
@@ -841,7 +997,10 @@ int main(int argc, char **argv)
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
-    run_guest_list();
+    const Uint64 scene_start = SDL_GetTicksNS();
+    rt_mem_init();
+    rt_hle_init(RT_HLE_BOOT, 0, 0);
+    run_guest_list(true);
     BifrostTarget *display = bifrost_target_find(&targets, FB, PITCH, 4, NULL, NULL);
     if (display && stencil_dirty.w && stencil_dirty.h) {
         Uint64 start = SDL_GetTicksNS();
@@ -851,6 +1010,7 @@ int main(int argc, char **argv)
     Uint64 wait_start = SDL_GetTicksNS();
     glFinish();
     finish_ns = SDL_GetTicksNS() - wait_start;
+    printf("cold_fixture_gpu_ready_ms=%.3f\n", (SDL_GetTicksNS() - scene_start)/1e6);
     printf("probe_cpu_us upload=%llu readback=%llu copy=%llu snapshot=%llu stencil=%llu final_gpu_wait=%llu\n",
            (unsigned long long)(upload_ns/1000), (unsigned long long)(readback_ns/1000),
            (unsigned long long)(copy_ns/1000), (unsigned long long)(snapshot_ns/1000),
@@ -861,7 +1021,7 @@ int main(int argc, char **argv)
         ok = measure_feedback_snapshot(display);
     }
     glDisable(GL_SCISSOR_TEST);
-    bool presented = display && present_scene(window, display->framebuffer);
+    bool presented = ok && present_scene(window, display);
     GLenum error = glGetError();
     printf("ge_to_gles=%s gl_error=0x%x window_swap=%s\n",
            ok ? "PASS" : "FAIL", error, presented ? "PASS" : "FAIL");

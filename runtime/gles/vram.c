@@ -14,23 +14,57 @@ static bool fits(const BifrostTarget *target, BifrostRect rect)
            (uint64_t)rect.y + rect.h <= target->desc.height;
 }
 
+static bool upload(const BifrostTarget *target, BifrostRect rect, const uint8_t *guest,
+                   size_t pitch, enum BifrostColorFormat format)
+{
+    const bool packed = format == BIFROST_RGB565;
+    const size_t bpp = packed ? 2 : 4;
+    if (!target || !target->framebuffer || !target->color || target->desc.format != format || !guest ||
+        !fits(target, rect) || (size_t)rect.w > SIZE_MAX / bpp)
+        return false;
+    const size_t row_size = (size_t)rect.w * bpp;
+    if (pitch < row_size || (size_t)rect.h > SIZE_MAX / row_size ||
+        (size_t)(rect.h - 1) > (SIZE_MAX - row_size) / pitch)
+        return false;
+    uint8_t *flipped = malloc(row_size * (size_t)rect.h);
+    if (!flipped) return false;
+    for (int row = 0; row < rect.h; ++row) {
+        uint8_t *out = flipped + (size_t)(rect.h - 1 - row) * row_size;
+        const uint8_t *in = guest + (size_t)row * pitch;
+        if (!packed) {
+            memcpy(out, in, row_size);
+            continue;
+        }
+        for (size_t x = 0; x < row_size; x += 2) {
+            const uint16_t word = (uint16_t)in[x] | ((uint16_t)in[x + 1] << 8);
+            const uint16_t rgb = ((word & 31u) << 11) | (word & 0x07e0u) | (word >> 11);
+            memcpy(out + x, &rgb, sizeof rgb);
+        }
+    }
+    glBindTexture(GL_TEXTURE_2D, target->color);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x, (int)target->desc.height-rect.y-rect.h,
+                    rect.w, rect.h, packed ? GL_RGB : GL_RGBA,
+                    packed ? GL_UNSIGNED_SHORT_5_6_5 : GL_UNSIGNED_BYTE, flipped);
+    free(flipped);
+    return true;
+}
+
 bool bifrost_vram_upload_rgba8(const BifrostTarget *target, BifrostRect rect,
                               const uint8_t *guest, size_t pitch)
 {
-    if (!rgba8(target) || !guest || !fits(target, rect) || (size_t)rect.w > SIZE_MAX / 4 ||
-        pitch < (size_t)rect.w * 4 || (size_t)rect.h > SIZE_MAX / ((size_t)rect.w * 4) ||
-        (size_t)(rect.h - 1) > (SIZE_MAX - (size_t)rect.w * 4) / pitch)
-        return false;
-    size_t row_size = (size_t)rect.w * 4;
-    uint8_t *flipped = malloc(row_size * (size_t)rect.h);
-    if (!flipped) return false;
-    for (int row = 0; row < rect.h; ++row)
-        memcpy(flipped + (size_t)(rect.h-1-row) * row_size, guest + (size_t)row * pitch, row_size);
-    glBindTexture(GL_TEXTURE_2D, target->color);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x, (int)target->desc.height-rect.y-rect.h,
-                    rect.w, rect.h, GL_RGBA, GL_UNSIGNED_BYTE, flipped);
-    free(flipped);
-    return true;
+    return upload(target, rect, guest, pitch, BIFROST_RGBA8888);
+}
+
+bool bifrost_vram_upload_rgb565(const BifrostTarget *target, BifrostRect rect,
+                               const uint8_t *guest, size_t pitch)
+{
+    /* The packed upload uses tightly packed rows, including odd widths. */
+    GLint alignment;
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+    const bool ok = upload(target, rect, guest, pitch, BIFROST_RGB565);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, alignment);
+    return ok;
 }
 
 static void read_rows(const BifrostTarget *target, int x, int y, uint8_t *guest, size_t words)

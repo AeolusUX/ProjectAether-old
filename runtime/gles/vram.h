@@ -10,6 +10,8 @@ typedef struct { int x, y, w, h; } BifrostRect;
  * Operations require a current context and can change framebuffer/texture bindings. */
 bool bifrost_vram_upload_rgba8(const BifrostTarget *target, BifrostRect rect,
                               const uint8_t *guest, size_t pitch);
+bool bifrost_vram_upload_rgb565(const BifrostTarget *target, BifrostRect rect,
+                               const uint8_t *guest, size_t pitch);
 bool bifrost_vram_read_rgba8(const BifrostTarget *target, int x, int y,
                             uint8_t *guest, size_t bytes);
 bool bifrost_vram_snapshot(const BifrostTarget *source, BifrostTarget *scratch);

@@ -23,8 +23,12 @@ if [ ! -r "$sdl_include/SDL3/SDL.h" ] || [ -e "$output" ] || [ -L "$output" ]; t
 fi
 
 temporary=$(mktemp "$output.XXXXXX")
-trap 'rm -f -- "$temporary"' EXIT
+fixture=$(mktemp -d)
+trap 'rm -f -- "$temporary"; rm -rf -- "$fixture"' EXIT
 trap 'exit 1' HUP INT TERM
+python3 -B "$script_dir/../stage4/make-smoke-fixture.py" ge "$fixture"
+python3 -B "$source_dir/recomp/recomp.py" --elf "$fixture/BIFROST.elf" --ghidra "$fixture/functions.json" \
+    --nids "$fixture/nids.tsv" --out "$fixture/generated" --all
 set --
 while IFS= read -r input; do
     case "$input" in
@@ -35,6 +39,7 @@ while IFS= read -r input; do
 done < "$bundle/link-inputs.txt"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I "$sdl_include" -I "$source_dir/runtime" -I "$backend" \
     "$script_dir/gles-ge-probe.c" "$backend/targets.c" "$backend/vram.c" \
+    "$fixture/generated/"*.c \
     -Wl,--wrap=rt_gpu_draw,--wrap=rt_gpu_texture_resident,--wrap=rt_gpu_texture_upload \
     -Wl,--wrap=rt_gpu_texture_is_target,--wrap=rt_gpu_memory_written,--wrap=rt_gpu_sync_span \
     -Wl,--wrap=rt_gpu_transfer_begin,--wrap=rt_gpu_transfer_end \
