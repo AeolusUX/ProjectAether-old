@@ -9,5 +9,6 @@ void px_present(const PxPresent *p);
 /* wakes the GL thread for the calls recorded so far */
 void px_kick(void);
 /* fence i (0..7) marks the GL work so far; the wait returns when the GPU has done it (at once when never set) */
+void px_vertex_wait(uint64_t seq);  /* the calls after it use vertices up to this job of the vertex thread */
 void px_fence(int i);
 void px_fence_wait(int i);

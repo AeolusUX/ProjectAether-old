@@ -214,6 +214,15 @@ static ptrdiff_t ar_put(const void *data, size_t size, size_t align) {
     g_ar_pos = o + size - (size_t)g_ar_seg * AR_SEG;
     return (ptrdiff_t)o;
 }
+/* A hardware batch whose vertices go straight into the arena (the vertex thread writes them there): where it
+ * starts, or -1 when it collects them in g_hverts. It stays in one piece: nothing else may be put after it
+ * until it is drawn (g_hb_end). */
+static ptrdiff_t g_hb = -1;
+static size_t g_hb_end;
+static uint64_t g_hb_seq;  /* its last job */
+static int hb_fits(size_t at, size_t verts, size_t idx) {  /* with its indices, which follow at the flush */
+    return at + verts * sizeof(GpuHwVertex) + idx * sizeof(uint32_t) + 4 <= (size_t)(g_ar_seg + 1) * AR_SEG;
+}
 static void ar_next_frame(void) {
     if (!g_ar) return;
     px_fence(g_ar_seg);
@@ -1402,7 +1411,7 @@ static void flush_impl(void) {
     if (!g_pending) return;
     g_pending = 0;
     const DrawState *s = &g_pend;
-    if ((s->hw ? !g_nhidx : !g_nverts) || !s->sw || !s->sh) { g_nverts = 0; g_nhverts = g_nhidx = 0; g_npar = 0; g_par_last = -1; return; }
+    if ((s->hw ? !g_nhidx : !g_nverts) || !s->sw || !s->sh) { g_nverts = 0; g_nhverts = g_nhidx = 0; g_npar = 0; g_par_last = -1; g_hb = -1; return; }
     const Target *t = &g_targets[s->target];
     uint64_t q0 = tns();
     bind_target(t);
@@ -1497,8 +1506,14 @@ static void flush_impl(void) {
     }
     ptrdiff_t av = -1, ai = -1;
     if (s->hw) {
-        av = ar_put(g_hverts, g_nhverts * sizeof(GpuHwVertex), sizeof(GpuHwVertex));
+        if (g_hb >= 0) { av = g_hb; bifrost_vd_kick(); px_vertex_wait(g_hb_seq); }
+        else av = ar_put(g_hverts, g_nhverts * sizeof(GpuHwVertex), sizeof(GpuHwVertex));
         if (av >= 0) ai = ar_put(g_hidx, g_nhidx * sizeof(uint32_t), sizeof(uint32_t));
+        if (ai < 0 && g_hb >= 0) {  /* no room for the indices: back out of the arena, the old way */
+            bifrost_vd_wait(g_hb_seq, VD_LIST);
+            grow((void **)&g_hverts, &g_hvcap, g_nhverts, sizeof(GpuHwVertex));
+            memcpy(g_hverts, g_ar + g_hb, g_nhverts * sizeof(GpuHwVertex));
+        }
         if (ai >= 0) glBindVertexArray(g_ar_hw_vao);
         else {
             g_hw_ring = (g_hw_ring + 1) % HW_RING;
@@ -1533,6 +1548,7 @@ static void flush_impl(void) {
         g_st.hw_batches++;
     } else glDrawArrays(GL_TRIANGLES, first, (GLsizei)g_nverts);
     g_nhverts = g_nhidx = 0;
+    g_hb = -1;
     g_npar = 0;
     g_par_last = -1;
     if (s->cull) glDisable(GL_CULL_FACE);  /* the other draws (quads, copies, the window) assume no culling */
@@ -1827,11 +1843,6 @@ void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
 
 int rt_gpu_hw_ready(void) { return g_on && g_prog_hw && g_par; }
 
-GpuHwVertex *rt_gpu_hw_verts(uint32_t nv) {
-    grow((void **)&g_hverts, &g_hvcap, g_nhverts + nv, sizeof(GpuHwVertex));
-    return g_hverts + g_nhverts;
-}
-
 /* why a draw could not join the batch before it: the first field group that differs */
 static const char *k_why[] = { "target", "texture", "sampler", "scissor", "blend", "colour mask", "depth", "stencil", "shader modes",
                                "uniforms", "hw or cull", "parameters full", "after a flush" };
@@ -1858,7 +1869,7 @@ uint32_t bifrost_hw_gd_gen;
 int bifrost_hw_par_same;  /* set by rt_gesoft: the parameters are those of its draw before */
 static int g_par_trust;  /* g_par_last is the block of the hardware draw before, as it came (no offset added) */
 
-void rt_gpu_draw_hw(const GpuDraw *d, int cull, const float *params, uint32_t nvec, const GpuHwVertex *v, uint32_t nv,
+void rt_gpu_draw_hw(const GpuDraw *d, int cull, const float *params, uint32_t nvec, const GpuHwSrc *v, uint32_t nv,
                     const uint32_t *idx, uint32_t n_idx) {
     if (!g_on || !nv || !n_idx) return;
     draw_log(d, NULL, n_idx, 1);
@@ -1888,6 +1899,7 @@ void rt_gpu_draw_hw(const GpuDraw *d, int cull, const float *params, uint32_t nv
         int slot = 0;
         if (g_mt) s.tex = s.sampler = 0;
         int join = g_pending && g_npar + nvec <= g_par_lim && !memcmp(&g_pend, &s, sizeof(s));
+        if (join && g_hb >= 0) join = g_hb_end == (size_t)g_ar_seg * AR_SEG + g_ar_pos && hb_fits(g_hb_end, nv, g_nhidx + n_idx);
         if (join && g_mt) {
             slot = -1;
             for (int k = 0; k < g_nbt && slot < 0; k++) if (g_bt[k] == mtex && g_bs[k] == msamp) slot = k;
@@ -1906,6 +1918,12 @@ void rt_gpu_draw_hw(const GpuDraw *d, int cull, const float *params, uint32_t nv
             if (g_ar && AR_WIN - g_arp_pos >= 8192) { g_par_base = (int)g_arp_pos; g_par_lim = AR_WIN - g_arp_pos < g_par_texels ? AR_WIN - g_arp_pos : g_par_texels; }
             else { g_par_base = -1; g_par_lim = g_par_texels; }
             if (g_mt) { g_nbt = 1; g_bt[0] = mtex; g_bs[0] = msamp; slot = 0; }
+            g_hb = -1;
+            if (g_ar && bifrost_vd_on()) {
+                size_t at = (size_t)g_ar_seg * AR_SEG + g_ar_pos, z = sizeof(GpuHwVertex);
+                at = (at + z - 1) / z * z;
+                if (hb_fits(at, nv, n_idx)) { g_hb = (ptrdiff_t)at; g_hb_end = at; }
+            }
         }
         float *P = g_par + (size_t)g_npar * 4;
         const size_t pbytes = nvec * 4 * sizeof(float);
@@ -1932,18 +1950,15 @@ void rt_gpu_draw_hw(const GpuDraw *d, int cull, const float *params, uint32_t nv
             g_par_last_n = nvec;
             g_npar += nvec;
         }
-        /* vertices decoded straight into the batch (rt_gpu_hw_verts) stay where they are; if a
-         * flush emptied the batch since, they move to its start */
-        GpuHwVertex *o = g_hverts + g_nhverts;
-        if (v != o) {
-            size_t vin = g_hverts && v >= g_hverts && v < g_hverts + g_hvcap ? (size_t)(v - g_hverts) : (size_t)-1;
-            grow((void **)&g_hverts, &g_hvcap, g_nhverts + nv, sizeof(GpuHwVertex));
-            if (vin != (size_t)-1) v = g_hverts + vin;
-            o = g_hverts + g_nhverts;
-            memmove(o, v, nv * sizeof(GpuHwVertex));
-        }
         id += (float)(slot * 65536 + (g_par_base > 0 ? g_par_base : 0));
-        for (uint32_t i = 0; i < nv; i++) o[i].id = id;
+        if (g_hb >= 0) {
+            g_hb_seq = bifrost_vd_submit(v, nv, (GpuHwVertex *)(g_ar + g_hb) + g_nhverts, id);
+            g_hb_end = (size_t)g_hb + (g_nhverts + nv) * sizeof(GpuHwVertex);
+            g_ar_pos = g_hb_end - (size_t)g_ar_seg * AR_SEG;
+        } else {
+            grow((void **)&g_hverts, &g_hvcap, g_nhverts + nv, sizeof(GpuHwVertex));
+            bifrost_vd_decode(v, nv, g_hverts + g_nhverts, id);
+        }
         grow((void **)&g_hidx, &g_hicap, g_nhidx + n_idx, sizeof(uint32_t));
         uint32_t base = (uint32_t)g_nhverts, *oi = g_hidx + g_nhidx;
         for (uint32_t i = 0; i < n_idx; i++) oi[i] = idx[i] + base;
@@ -2256,7 +2271,7 @@ static void *ge_worker(void *u) {
         GeJob j = g_q[g_qhead % GEQ];
         pthread_mutex_unlock(&g_qm);
         switch (j.kind) {
-        case JOB_LIST: bifrost_tl(TL_LIST_IN, j.id); rt_ge_skip_draw = j.skip; run_list_timed(j.a, j.b, j.id); px_kick(); bifrost_tl(TL_LIST_OUT, j.id); __atomic_store_n(&g_list_done, j.id, __ATOMIC_RELEASE); break;
+        case JOB_LIST: bifrost_tl(TL_LIST_IN, j.id); rt_ge_skip_draw = j.skip; run_list_timed(j.a, j.b, j.id); px_kick(); bifrost_vd_wait_all(); bifrost_tl(TL_LIST_OUT, j.id); __atomic_store_n(&g_list_done, j.id, __ATOMIC_RELEASE); break;
         case JOB_PRESENT: present_impl(j.a, j.b, j.c, j.skip); break;
         case JOB_MEMCHANGED: ge_memory_changed(); break;
         case JOB_CALL: j.fn(j.arg); px_kick(); break;
@@ -2379,6 +2394,7 @@ void rt_gpu_report(void) {
     bifrost_ge_wait_idle();
     bifrost_tl_write();
     px_report();
+    bifrost_vd_report();
     if (!g_on) return;
     if (g_threaded > 0) printf("[gpu] game thread waited for the drawing %llu times, %.1f s in all\n", g_waits, g_wait_us / 1e6);
     if (g_threaded > 0) printf("[gpu] sceGeListSync: waited %llu times (%.1f s), %llu asked while drawing\n", g_lwaits, g_lwait_us / 1e6, g_lpeeks);

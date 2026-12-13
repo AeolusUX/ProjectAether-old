@@ -14,6 +14,7 @@
 #include <string.h>
 #include "bifrost_timeline.h"
 #include "gl_proxy_present.h"
+#include "rt_gpu_hw.h"
 
 typedef struct { void (*run)(void *); uint32_t len, dlen; } PxHdr;
 
@@ -134,6 +135,15 @@ static int fence_poll(int i, uint64_t ns) {
     return 1;
 }
 static void fence_wait(void *p) { while (!fence_poll(*(int *)p, 1000000000u)) {} }
+/* the GL calls after this one use vertices the vertex thread is still writing: up to its job seq */
+struct pxvert { PxHdr h; uint64_t seq; };
+static void pxr_vertex_wait(void *p) { bifrost_vd_wait(((struct pxvert *)p)->seq, VD_GL); }
+void px_vertex_wait(uint64_t seq) {
+    if (!px_on || t_gl) { bifrost_vd_wait(seq, VD_LIST); return; }
+    struct pxvert *s = px_alloc(sizeof(*s), 0, pxr_vertex_wait);
+    s->seq = seq;
+    px_commit();
+}
 struct pxfence { PxHdr h; int i; };
 static void pxr_fence(void *p) {
     int i = ((struct pxfence *)p)->i;

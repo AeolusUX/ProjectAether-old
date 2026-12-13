@@ -213,6 +213,7 @@ static void hle_DisplaySetFrameBuf(RtCtx *c) {
                 if (l_real) debt += (int64_t)(real - l_real) - (int64_t)(now - l_now);
                 l_real = real; l_now = now;
             } else debt = bifrost_host_late_us(now) - (int64_t)wait;
+            const int64_t slack = -debt;  /* how early the frame was ready for its slot */
             if (debt < 0) debt = 0;
             if (debt > 3 * (int64_t)VBLANK_US) debt = 3 * (int64_t)VBLANK_US;
             /* A movie plays at a steady 30 fps: a longer frame would have to decode two or three of its
@@ -220,9 +221,32 @@ static void hle_DisplaySetFrameBuf(RtCtx *c) {
             extern uint64_t bifrost_movie_pictures;
             static uint64_t m_seen, m_now;
             if (bifrost_movie_pictures != m_seen) { m_seen = bifrost_movie_pictures; m_now = now; }
-            if (m_seen && now - m_now < 200000) debt = 0;
+            const int movie = m_seen && now - m_now < 200000;
+            if (movie) debt = 0;
             if (old) nv = 2 + (debt >= (int64_t)VBLANK_US) + (debt >= 2 * (int64_t)VBLANK_US);
             else nv = 2 + (debt >= (int64_t)VBLANK_US / 2) + (debt >= (int64_t)VBLANK_US * 3 / 2);
+            /* Scenes too heavy for 30 fps settle at a steady 20 (what the game itself keeps on a PSP in its big
+             * fights) instead of mixing frames of 33, 50 and 67 ms: with 4 of the last 12 frames late every
+             * frame gets 3 vblanks, until they have been ready in time for 30 fps for a while. When 30 fps
+             * then fails again soon, the next try comes later. BIFROST_PACE_MIX=1: the mix. */
+            static int mix = -1, steady, run, need = 24, since = 1000;
+            static uint32_t lates;
+            if (mix < 0) mix = old || getenv("BIFROST_PACE_MIX") != NULL;
+            if (mix || movie) { steady = 0; lates = 0; }
+            else if (!steady) {
+                lates = lates << 1 | (nv > 2);
+                since++;
+                if (__builtin_popcount(lates & 0xFFF) >= 4) {
+                    steady = 1;
+                    run = 0;
+                    need = since < 90 ? (need < 384 ? need * 2 : 384) : 24;
+                }
+            } else {
+                if (slack >= (int64_t)VBLANK_US + 2000) run++;
+                else run = run > 4 ? run - 4 : 0;
+                if (run >= need) { steady = 0; lates = 0; since = 0; }
+            }
+            if (steady && nv < 3) nv = 3;
         }
         g_next_flip = (g_next_flip > now ? g_next_flip : now) + nv * VBLANK_US - 10;
         if (wait > 1000) k_wait(WT_VBLANK, 0, wait);

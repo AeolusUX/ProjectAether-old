@@ -2095,6 +2095,148 @@ static void decode_hw_range(const VFmt *f, const uint8_t *vbase, uint32_t lo, ui
 #undef VP
 }
 
+/* --- the vertex thread (rt_gpu_hw.h) --- */
+void bifrost_vd_decode(const GpuHwSrc *s, uint32_t nv, GpuHwVertex *out, float id) {
+    /* a few at a time in the cache, then out: the mapped buffers are slow to write field by field */
+    enum { N = 48 };
+    GpuHwVertex t[N];
+    const VFmt *f = s->fmt;
+    for (uint32_t i = 0; i < nv; i += N) {
+        uint32_t n = nv - i < N ? nv - i : N;
+        decode_hw_range(f, s->p, i, i + n - 1, t);
+        for (uint32_t k = 0; k < n; k++) t[k].id = id;
+        memcpy(out + i, t, n * sizeof(GpuHwVertex));
+    }
+}
+typedef struct { VFmt f; const uint8_t *p; GpuHwVertex *out; uint32_t nv; float id; } VdJob;
+#define VDQ 1024u
+#define VDSEQ __ATOMIC_SEQ_CST
+static VdJob g_vdq[VDQ];
+static uint64_t g_vd_sub, g_vd_done;       /* jobs queued and finished */
+static int g_vd_sleeps;
+static uint32_t g_vd_new;                  /* vertices queued since the thread was last woken */
+static uint64_t g_vd_want[2];              /* what each waiting thread needs (0: it does not wait) */
+static pthread_mutex_t g_vd_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_vd_c = PTHREAD_COND_INITIALIZER, g_vd_d = PTHREAD_COND_INITIALIZER;
+static void *vd_thread(void *u) {
+    (void)u;
+    for (;;) {
+        uint64_t k = g_vd_done;
+        if (__atomic_load_n(&g_vd_sub, VDSEQ) == k) {
+            pthread_mutex_lock(&g_vd_m);
+            __atomic_store_n(&g_vd_sleeps, 1, VDSEQ);
+            while (__atomic_load_n(&g_vd_sub, VDSEQ) == k) pthread_cond_wait(&g_vd_c, &g_vd_m);
+            __atomic_store_n(&g_vd_sleeps, 0, VDSEQ);
+            pthread_mutex_unlock(&g_vd_m);
+        }
+        const VdJob *j = &g_vdq[k % VDQ];
+        GpuHwSrc s = { &j->f, j->p };
+        bifrost_vd_decode(&s, j->nv, j->out, j->id);
+        __atomic_store_n(&g_vd_done, ++k, VDSEQ);
+        for (int i = 0; i < 2; i++) {
+            uint64_t w = __atomic_load_n(&g_vd_want[i], VDSEQ);
+            if (w && k >= w) {
+                pthread_mutex_lock(&g_vd_m);
+                pthread_cond_broadcast(&g_vd_d);
+                pthread_mutex_unlock(&g_vd_m);
+                break;
+            }
+        }
+    }
+    return NULL;
+}
+int bifrost_vd_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern int bifrost_ge_threaded(void);
+        const char *e = getenv("BIFROST_VERTEX_THREAD");
+        pthread_t t;
+        on = !(e && e[0] == '0') && bifrost_ge_threaded() && pthread_create(&t, NULL, vd_thread, NULL) == 0;
+        if (on) { pthread_detach(t); printf("[gpu] vertices are decoded on a thread of their own\n"); }
+    }
+    return on;
+}
+void bifrost_vd_kick(void) {
+    g_vd_new = 0;
+    if (!__atomic_load_n(&g_vd_sleeps, VDSEQ)) return;
+    pthread_mutex_lock(&g_vd_m);
+    pthread_cond_signal(&g_vd_c);
+    pthread_mutex_unlock(&g_vd_m);
+}
+void bifrost_vd_wait(uint64_t seq, int who) {
+    if (__atomic_load_n(&g_vd_done, VDSEQ) >= seq) return;
+    pthread_mutex_lock(&g_vd_m);
+    __atomic_store_n(&g_vd_want[who], seq, VDSEQ);
+    pthread_cond_signal(&g_vd_c);
+    while (__atomic_load_n(&g_vd_done, VDSEQ) < seq) pthread_cond_wait(&g_vd_d, &g_vd_m);
+    __atomic_store_n(&g_vd_want[who], 0, VDSEQ);
+    pthread_mutex_unlock(&g_vd_m);
+}
+/* The game copies the vertices of one model after another into the same piece of VRAM with the GE's block
+ * transfer, and draws them from there: by the time the vertex thread reads them, the next model may be in their
+ * place. So a job reads such vertices where the transfer took them from, which stays as it is until the list is
+ * done. A transfer onto memory that queued jobs still read from waits for them. */
+typedef struct { const uint8_t *lo, *hi, *src; } VdCopy;  /* src NULL: the copy is not in one piece */
+#define VDC 64
+static VdCopy g_vdc[VDC];
+static int g_nvdc;
+static const uint8_t *g_vd_lo[2], *g_vd_hi[2];  /* what queued jobs read: from RAM, from VRAM */
+static unsigned long long g_vd_moved, g_vd_direct, g_vd_waits;
+static int vd_is_vram(const uint8_t *p) { const uint8_t *v = rt_ptr(VRAM); return p >= v && p < v + 0x800000; }
+void bifrost_vd_wait_all(void) {
+    bifrost_vd_wait(g_vd_sub, VD_LIST);
+    g_nvdc = 0;  /* the game may change its memory from here on */
+    g_vd_lo[0] = g_vd_hi[0] = g_vd_lo[1] = g_vd_hi[1] = NULL;
+}
+static void vd_transfer(const uint8_t *dst, const uint8_t *src, size_t dspan, size_t sspan, int whole) {
+    if (!g_vd_sub && !bifrost_vd_on()) return;
+    const uint8_t *hi = dst + dspan;
+    for (int i = 0; i < 2; i++)
+        if (g_vd_lo[i] && dst < g_vd_hi[i] && hi > g_vd_lo[i]) {
+            if (__atomic_load_n(&g_vd_done, VDSEQ) < g_vd_sub) { g_vd_waits++; bifrost_vd_wait(g_vd_sub, VD_LIST); }
+            g_vd_lo[0] = g_vd_hi[0] = g_vd_lo[1] = g_vd_hi[1] = NULL;
+        }
+    /* a copy of memory that changes now, or that this one covers, says nothing any more */
+    int n = 0;
+    for (int i = 0; i < g_nvdc; i++) {
+        const VdCopy c = g_vdc[i];
+        if (c.src && dst < c.src + (c.hi - c.lo) && hi > c.src) continue;
+        if (c.lo >= dst && c.hi <= hi) continue;
+        g_vdc[n++] = c;
+    }
+    if (n == VDC) { memmove(g_vdc, g_vdc + 1, (VDC - 1) * sizeof(g_vdc[0])); n--; }
+    if (whole && dst < src + sspan && hi > src) whole = 0;
+    g_vdc[n++] = (VdCopy){ dst, hi, whole ? src : NULL };
+    g_nvdc = n;
+}
+static const uint8_t *vd_source(const uint8_t *p, size_t size) {
+    for (int i = g_nvdc - 1; i >= 0; i--) {
+        const VdCopy *c = &g_vdc[i];
+        if (p >= c->hi || p + size <= c->lo) continue;
+        if (c->src && p >= c->lo && p + size <= c->hi) { g_vd_moved++; p = c->src + (p - c->lo); }
+        else g_vd_direct++;
+        break;
+    }
+    int v = vd_is_vram(p);
+    if (!g_vd_lo[v] || p < g_vd_lo[v]) g_vd_lo[v] = p;
+    if (p + size > g_vd_hi[v]) g_vd_hi[v] = p + size;
+    return p;
+}
+void bifrost_vd_report(void) {
+    if (g_vd_sub) printf("[gpu] vertex thread: %llu draws, %llu read before a block transfer, %llu after one, %llu transfers waited\n",
+                         (unsigned long long)g_vd_sub, g_vd_moved, g_vd_direct, g_vd_waits);
+}
+uint64_t bifrost_vd_submit(const GpuHwSrc *s, uint32_t nv, GpuHwVertex *out, float id) {
+    uint64_t k = g_vd_sub;
+    if (k >= VDQ) bifrost_vd_wait(k - VDQ + 1, VD_LIST);  /* the queue is full */
+    const VFmt *f = s->fmt;
+    g_vdq[k % VDQ] = (VdJob){ *f, vd_source(s->p, (size_t)nv * (size_t)f->size), out, nv, id };
+    __atomic_store_n(&g_vd_sub, k + 1, VDSEQ);
+    g_vd_new += nv;
+    if (g_vd_new >= 1024) bifrost_vd_kick();  /* else at the flush of the batch, or who waits for it */
+    return k + 1;
+}
+
 static int hw_eligible(const VFmt *f, uint32_t prim) {
     return g_gpu && !g_soft && hw_enabled() && rt_gpu_hw_ready() && !f->through && f->morph == 1 && prim >= 3 && prim <= 5 && g_cur.gouraud &&
            !g_cur.clear && X.uvgen == 0 && !rtt_tracing();
@@ -2103,16 +2245,11 @@ static int hw_eligible(const VFmt *f, uint32_t prim) {
 static uint32_t *g_hidx;
 static size_t g_hidxcap;
 
-static void gpu_hw_submit(const VFmt *f, const uint8_t *vbase, uint32_t hi, GpuHwVertex *hv, uint32_t nv, uint32_t n);
+static void gpu_hw_submit(const VFmt *f, const uint8_t *first, uint32_t nv, uint32_t n);
 
 /* the draw of ge_draw_prim on the hardware path; map holds the vertex of each index, from lo */
 static void gpu_hw_prim(const VFmt *f, uint32_t prim, uint32_t count, const uint8_t *vbase, const int *map, uint32_t lo, uint32_t hi) {
     uint32_t nv = hi - lo + 1;
-    GpuHwVertex *hv = rt_gpu_hw_verts(nv);  /* decoded straight into the renderer's batch */
-    static int per_vertex = -1;
-    if (per_vertex < 0) per_vertex = getenv("BIFROST_DECODE_PER_VERTEX") != NULL;
-    if (per_vertex) for (uint32_t i = lo; i <= hi; i++) decode_hw(f, vbase + (size_t)i * f->size, &hv[i - lo]);
-    else decode_hw_range(f, vbase, lo, hi, hv);
     ge_stats.verts_xformed += nv;
     uint32_t ntri = prim == 3 ? count / 3 : count - 2, n = 0;
     grow((void **)&g_hidx, &g_hidxcap, (size_t)ntri * 3, sizeof(uint32_t));
@@ -2126,11 +2263,11 @@ static void gpu_hw_prim(const VFmt *f, uint32_t prim, uint32_t count, const uint
         }
     else for (uint32_t i = 2; i < count; i++) { g_hidx[n++] = M(0); g_hidx[n++] = M(i - 1); g_hidx[n++] = M(i); }
 #undef M
-    gpu_hw_submit(f, vbase, hi, hv, nv, n);
+    gpu_hw_submit(f, vbase + (size_t)lo * f->size, nv, n);
 }
 
-/* the decoded vertices hv[0..nv) and the n indices in g_hidx as one draw; hi is the last vertex */
-static void gpu_hw_submit(const VFmt *f, const uint8_t *vbase, uint32_t hi, GpuHwVertex *hv, uint32_t nv, uint32_t n) {
+/* the nv vertices from `first` on and the n indices in g_hidx as one draw; the renderer has them decoded */
+static void gpu_hw_submit(const VFmt *f, const uint8_t *first, uint32_t nv, uint32_t n) {
     static GpuDraw gd;
     static float P[GPU_HW_BLOCK * 4];
     static uint32_t bone_offset;
@@ -2167,15 +2304,20 @@ static void gpu_hw_submit(const VFmt *f, const uint8_t *vbase, uint32_t hi, GpuH
     s_nvec = nvec;
     bifrost_hw_par_same = same;
     /* what the software path leaves for the next draw: the last vertex's texture coordinates and normal */
-    /* without skinning, the decoded vertex in the batch holds them already */
-    RawV r;
-    const float *luv = hv[nv - 1].uv, *lnrm = hv[nv - 1].nrm;
-    if (f->wt) { decode_vertex(f, vbase + (size_t)hi * f->size, &r); luv = r.uv; lnrm = r.nrm; }
-    if (X.readuv) { g_last_uv[0] = luv[0] * X.uscale + X.uoff; g_last_uv[1] = luv[1] * X.vscale + X.voff; }
-    if (f->nrm) memcpy(g_last_nrm, lnrm, sizeof(g_last_nrm));
+    if (X.readuv || f->nrm) {
+        const uint8_t *last = first + (size_t)(nv - 1) * f->size;
+        RawV r;
+        GpuHwVertex h;
+        const float *luv = h.uv, *lnrm = h.nrm;
+        if (f->wt) { decode_vertex(f, last, &r); luv = r.uv; lnrm = r.nrm; }
+        else decode_hw(f, last, &h);
+        if (X.readuv) { g_last_uv[0] = luv[0] * X.uscale + X.uoff; g_last_uv[1] = luv[1] * X.vscale + X.voff; }
+        if (f->nrm) memcpy(g_last_nrm, lnrm, sizeof(g_last_nrm));
+    }
     int cull = 0;
     if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? 1 : 2;
-    rt_gpu_draw_hw(&gd, cull, P, nvec, hv, nv, g_hidx, n);
+    GpuHwSrc src = { f, first };
+    rt_gpu_draw_hw(&gd, cull, P, nvec, &src, nv, g_hidx, n);
 }
 
 /* --- PRIM --------------------------------------------------------------------------- */
@@ -2332,7 +2474,7 @@ void ge_draw_prim(uint32_t op) {
  * The game sends about nine of ten primitives this way, 6 vertices each. BIFROST_NO_PRIM_RUNS=1: one by one. */
 uint32_t ge_draw_prims(uint32_t op, uint32_t pc, uint32_t stall) {
     static int off = -1;
-    if (off < 0) off = getenv("BIFROST_NO_PRIM_RUNS") != NULL || getenv("RT_GE_TRACE_LIST") != NULL || getenv("BIFROST_DECODE_PER_VERTEX") != NULL;
+    if (off < 0) off = getenv("BIFROST_NO_PRIM_RUNS") != NULL || getenv("RT_GE_TRACE_LIST") != NULL;
     static VFmt f;
     static uint32_t f_vt = 0xFFFFFFFFu;
     enum { MAX_RUN = 256 };
@@ -2367,8 +2509,6 @@ uint32_t ge_draw_prims(uint32_t op, uint32_t pc, uint32_t stall) {
     if (!hw_eligible(&f, 3)) { ge_stats.setups_reused -= m - 1; ge_draw_prim(op); return 1; }
     const uint8_t *vbase = rt_ptr(ge.vaddr);
     ge.vaddr += nv * f.size;
-    GpuHwVertex *hv = rt_gpu_hw_verts(nv);
-    decode_hw_range(&f, vbase, 0, nv - 1, hv);
     ge_stats.verts_xformed += nv;
     grow((void **)&g_hidx, &g_hidxcap, nidx, sizeof(uint32_t));
     uint32_t *o = g_hidx;
@@ -2378,7 +2518,7 @@ uint32_t ge_draw_prims(uint32_t op, uint32_t pc, uint32_t stall) {
         else if (type[k] == 4) for (uint32_t i = a; i + 2 < e; i++, o += 3) { uint32_t odd = (i - a) & 1; o[0] = i + odd; o[1] = i + 1 - odd; o[2] = i + 2; }
         else for (uint32_t i = a + 2; i < e; i++, o += 3) { o[0] = a; o[1] = i - 1; o[2] = i; }
     }
-    gpu_hw_submit(&f, vbase, nv - 1, hv, nv, nidx);
+    gpu_hw_submit(&f, vbase, nv, nidx);
     return m;
 }
 
@@ -2408,6 +2548,8 @@ void ge_block_transfer(uint32_t op) {
         trace_new((uint64_t)src ^ (uint64_t)dst << 28 ^ (uint64_t)(w | h << 10) << 40 ^ (uint64_t)bpp << 62 ^ 0x5A5A))
         printf("[rtt] flip %llu: transfer %08X/%u (%u,%u) -> %08X/%u (%u,%u) %ux%u bpp %u\n", (unsigned long long)g_flip,
                src, sstride, sx, sy, dst, dstride, dx, dy, w, h, bpp);
+    vd_transfer(rt_ptr(dst + (dy * dstride + dx) * bpp), rt_ptr(src + (sy * sstride + sx) * bpp), ((size_t)(h - 1) * dstride + w) * bpp,
+                ((size_t)(h - 1) * sstride + w) * bpp, h == 1 || (dstride == w && sstride == w));
     for (uint32_t y = 0; y < h; y++)
         memmove(rt_ptr(dst + ((dy + y) * dstride + dx) * bpp), rt_ptr(src + ((sy + y) * sstride + sx) * bpp), w * bpp);
     stamp_pages(dst + (dy * dstride + dx) * bpp, dst + ((dy + h - 1) * dstride + dx + w) * bpp);  /* textures there changed */
