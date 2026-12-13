@@ -1476,7 +1476,8 @@ static void flush_impl(void) {
             glBindTexture(GL_TEXTURE_2D, g_par_tex[g_par_ring]);
             glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, PAR_W, (GLsizei)rows, GL_RGBA, GL_FLOAT, g_par);
         }
-        glBindSampler(1, 0);
+        /* a buffer texture uses no sampler, but Mali driver g29p1 (5.10 kernel) crashes in the draw without one */
+        glBindSampler(1, g_point);
     }
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, s->tex ? s->tex : g_white);
