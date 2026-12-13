@@ -14,5 +14,8 @@ The project uses the pinned [gow-psp-recomp v1.6.0 source](https://github.com/Dr
 - `scripts/stage2/` contains the Ports graphics and framebuffer probes.
 - `scripts/stage3/prepare-coo-iso.sh` uses an already-built upstream `gow_disc` to prepare a local input from the player's ISO.
 - `scripts/stage3/prepare-coo-disc.py` is a separate helper for converting the tested CSO dump to ISO.
+- `runtime/gles/` contains the OpenGL ES renderer and the modified runtime for the R36S.
+- `docker/arm64-build/` builds the game binary on a PC. The generated game code it needs is not included.
+- `scripts/stage5/` contains the Ports launcher and the replay and comparison tools.
 
 Game images, extracted files, locally generated code, and device logs are kept outside this repository.
