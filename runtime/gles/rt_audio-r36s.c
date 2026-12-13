@@ -86,7 +86,7 @@ static void wav_header(FILE *f, uint32_t frames) {
 
 #ifdef GOW_HAVE_SDL
 #include <SDL3/SDL.h>
-/* Bifrost (R36S): the device queue kept, BIFROST_AUDIO_MS (default 120 ms; upstream 50 ms). A deeper
+/* Aether (R36S): the device queue kept, BIFROST_AUDIO_MS (default 120 ms; upstream 50 ms). A deeper
  * cushion lets a slow frame pass without the sound running dry. */
 static uint32_t g_target_frames = 5292u;
 #define TARGET_FRAMES g_target_frames

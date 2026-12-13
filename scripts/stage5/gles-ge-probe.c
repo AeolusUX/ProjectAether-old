@@ -953,7 +953,7 @@ int main(int argc, char **argv)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-    SDL_Window *window = SDL_CreateWindow("Bifrost GE to GLES Probe", WIDTH, HEIGHT,
+    SDL_Window *window = SDL_CreateWindow("Aether GE to GLES Probe", WIDTH, HEIGHT,
                                           SDL_WINDOW_FULLSCREEN | SDL_WINDOW_OPENGL);
     SDL_GLContext context = window && request_60hz_mode(window) ? SDL_GL_CreateContext(window) : NULL;
     if (!context) {

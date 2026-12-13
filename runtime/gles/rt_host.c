@@ -817,7 +817,7 @@ static void rec_skip(uint64_t now, uint64_t next, uint64_t us) {
     fprintf(g_rec, "skip=%llu:%llu:%llu\n", (unsigned long long)now, (unsigned long long)next, (unsigned long long)us);
 }
 
-/* Project Bifrost: how far the game's clock is behind the wall clock now, in us (negative: ahead) */
+/* Project Aether: how far the game's clock is behind the wall clock now, in us (negative: ahead) */
 int64_t bifrost_host_late_us(uint64_t now_virt) {
     return g_anchored ? (int64_t)now_us() - (int64_t)(g_wall0 + (now_virt - g_virt0)) : 0;
 }

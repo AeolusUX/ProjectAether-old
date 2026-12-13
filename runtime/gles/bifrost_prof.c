@@ -1,4 +1,4 @@
-/* Project Bifrost: a tiny sampling profiler for Linux ARM64 handhelds without perf.
+/* Project Aether: a tiny sampling profiler for Linux ARM64 handhelds without perf.
  * With BIFROST_PROF=FILE, the process is sampled every millisecond of CPU time (SIGPROF); at
  * exit each sampled program counter is written to FILE with its count, as offsets from the
  * executable's load address, for symbolizing with nm (scripts/stage5/prof-report.py). */

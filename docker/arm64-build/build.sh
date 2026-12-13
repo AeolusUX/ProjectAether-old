@@ -1,5 +1,5 @@
 #!/bin/bash
-# Project Bifrost: builds the R36S game binary inside bifrost-arm64-build (see Dockerfile).
+# Project Aether: builds the R36S game binary inside bifrost-arm64-build (see Dockerfile).
 #   /work/in    inputs copied from the handheld (scripts/stage5/pull-build-inputs.sh): upstream
 #               runtime, bundle libraries, the game's generated code (never committed), libSDL3
 #   /work/repo  this repository (runtime/gles sources)

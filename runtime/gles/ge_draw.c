@@ -107,7 +107,7 @@ static GLuint compile_shader(GLenum stage, const char *source)
     if (ok) return shader;
     char log[1024] = {0};
     glGetShaderInfoLog(shader, sizeof log, NULL, log);
-    fprintf(stderr, "Bifrost GE shader compile: %s\n", log);
+    fprintf(stderr, "Aether GE shader compile: %s\n", log);
     glDeleteShader(shader);
     return 0;
 }
@@ -130,7 +130,7 @@ bool bifrost_ge_draw_init(BifrostGeDraw *renderer)
         if (renderer->program) {
             char log[1024] = {0};
             glGetProgramInfoLog(renderer->program, sizeof log, NULL, log);
-            fprintf(stderr, "Bifrost GE program link: %s\n", log);
+            fprintf(stderr, "Aether GE program link: %s\n", log);
         }
         bifrost_ge_draw_destroy(renderer);
         return false;

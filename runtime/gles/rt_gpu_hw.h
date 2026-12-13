@@ -1,4 +1,4 @@
-/* Project Bifrost: hardware transform and lighting for the GLES renderer (the way PPSSPP draws).
+/* Project Aether: hardware transform and lighting for the GLES renderer (the way PPSSPP draws).
  * rt_gesoft.c decodes the PSP vertices of a 3D draw into model-space floats and hands them over
  * untransformed, with one block of per-draw parameters (matrices, bones, lights, material); the
  * vertex shader in rt_gpu_gles.c skins, transforms, lights and projects them. Draws with the same

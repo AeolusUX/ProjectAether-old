@@ -189,7 +189,7 @@ static void hle_DisplaySetFrameBuf(RtCtx *c) {
     }
     if (closed) k_stop(RT_ABORT_HLE, 0, (uint32_t)g_frames, "window closed");
     else if (bifrost_stop_at_us && rt_frames_host_us() >= bifrost_stop_at_us)
-        k_stop(RT_ABORT_BUDGET, 0, (uint32_t)g_frames, "Bifrost trace wall limit reached");
+        k_stop(RT_ABORT_BUDGET, 0, (uint32_t)g_frames, "Aether trace wall limit reached");
     if (rt_max_frames && g_frames >= rt_max_frames) k_stop(RT_ABORT_BUDGET, 0, (uint32_t)g_frames, "frame limit reached");
     if (A0 && prev && A0 != prev) {
         uint64_t now = k_now, wait = g_next_flip > now ? g_next_flip - now : 0;

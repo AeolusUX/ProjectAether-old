@@ -1967,7 +1967,7 @@ static void submit_line(const Vtx *a, const Vtx *b) {
     }
 }
 
-/* --- hardware transform (Project Bifrost, rt_gpu_hw.h) ------------------------------- */
+/* --- hardware transform (Project Aether, rt_gpu_hw.h) ------------------------------- */
 /* A 3D draw of triangles goes to the GPU untransformed when nothing in it needs the software
  * path: GPU-only rendering, no morphing, smooth shading, texture coordinates from the vertices.
  * BIFROST_HW=0 turns it off. */

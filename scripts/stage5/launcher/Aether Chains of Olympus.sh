@@ -1,5 +1,5 @@
 #!/bin/bash
-# Local Bifrost test: Chains of Olympus with the GLES renderer (recorded menu input, two runs).
+# Local Aether test: Chains of Olympus with the GLES renderer (recorded menu input, two runs).
 if [ -d /opt/system/Tools/PortMaster ]; then
     controlfolder=/opt/system/Tools/PortMaster
 elif [ -d /opt/tools/PortMaster ]; then

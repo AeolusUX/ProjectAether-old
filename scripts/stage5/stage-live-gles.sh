@@ -16,7 +16,7 @@ bundle="$prior/bundle"
 sdl_include="$prior/include"
 input="$stage/menu-source.1mdWBU/replay-input.txt"
 trace="$stage/title-trace.fWEtBf"
-launcher="/roms/ports/Bifrost Chains of Olympus Test.sh"
+launcher="/roms/ports/Aether Chains of Olympus Test.sh"
 iso=/roms/ports/gow-psp-stage3/cache/chains-of-olympus.iso
 test "$(git -C "$source" rev-parse HEAD)" = 0eef207548ad1c4c537d79dd8ad0e6de3b6d280b
 test -r "$input" && test -r "$trace/rt_hle.o" && test -r "$trace/rt_gesoft.o"
@@ -101,7 +101,7 @@ bash -n "$work/run.sh"
 cp -- "$launcher" "$work/previous-launcher.sh"
 cat >"$work/launcher.sh" <<EOF
 #!/bin/bash
-# Local Bifrost test: Chains of Olympus with the GLES renderer (recorded menu input, two runs).
+# Local Aether test: Chains of Olympus with the GLES renderer (recorded menu input, two runs).
 if [ -d /opt/system/Tools/PortMaster ]; then
     controlfolder=/opt/system/Tools/PortMaster
 elif [ -d /opt/tools/PortMaster ]; then

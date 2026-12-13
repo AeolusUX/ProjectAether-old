@@ -212,7 +212,7 @@ void __wrap_rt_frames_present(uint64_t frame, uint64_t time, uint32_t address,
         } else {
             failed = true;
         }
-        if (failed) fprintf(stderr, "Bifrost menu trace incomplete\n");
+        if (failed) fprintf(stderr, "Aether menu trace incomplete\n");
         fclose(output);
         output = NULL;
     }

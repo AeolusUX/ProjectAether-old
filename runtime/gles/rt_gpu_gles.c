@@ -1,4 +1,4 @@
-/* Project Bifrost: the pinned runtime's hardware renderer interface (rt_gpu.h) on OpenGL ES 3.0,
+/* Project Aether: the pinned runtime's hardware renderer interface (rt_gpu.h) on OpenGL ES 3.0,
  * for handhelds without a usable Vulkan driver (the R36S Mali-G31 on dArkOS).
  *
  * Adapted from gow-psp-recomp v1.6.0 runtime/rt_gpu.c and runtime/shaders/ge.hlsl (GPL-3.0). The

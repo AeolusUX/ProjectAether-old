@@ -616,7 +616,7 @@ int main(int argc, char **argv)
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
-            window = SDL_CreateWindow("Bifrost Menu Frame Comparison", 640, 480,
+            window = SDL_CreateWindow("Aether Menu Frame Comparison", 640, 480,
                                       SDL_WINDOW_FULLSCREEN | SDL_WINDOW_OPENGL);
             context = window ? SDL_GL_CreateContext(window) : NULL;
             ok = context && bifrost_ge_draw_init(&r.renderer);

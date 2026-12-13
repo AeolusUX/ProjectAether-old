@@ -9,7 +9,7 @@ export BIFROST_TEST_ARGS="--perf-csv $tag-frames.csv --record-input $tag-recorde
 sudo -n systemctl stop emulationstation; sleep 2
 trap 'sudo -n /usr/local/bin/perfnorm >/dev/null 2>&1; sudo -n systemctl start emulationstation; echo done >$tag.done' EXIT
 sudo -n /usr/local/bin/perfmax performance /roms/ports/bench >/dev/null 2>&1
-nice -n 0 bash "/roms/ports/Bifrost Chains of Olympus.sh" & sh=$!
+nice -n 0 bash "/roms/ports/Aether Chains of Olympus.sh" & sh=$!
 p=; for i in $(seq 60); do p=$(pgrep -x native-best) && break; sleep .5; done
 [ -n "$p" ] && sudo -n renice -n -19 -p $p >/dev/null
 while kill -0 $p 2>/dev/null; do

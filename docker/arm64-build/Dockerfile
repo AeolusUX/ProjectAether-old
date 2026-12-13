@@ -1,4 +1,4 @@
-# Project Bifrost: cross-build image for the R36S (dArkOS4Clone = Debian 13 trixie, arm64, glibc 2.41).
+# Project Aether: cross-build image for the R36S (dArkOS4Clone = Debian 13 trixie, arm64, glibc 2.41).
 # Same Debian release as the handheld, so the C library and GLES dispatch library match; the
 # compiler runs natively on the PC (x86-64) and targets aarch64.
 FROM debian:trixie

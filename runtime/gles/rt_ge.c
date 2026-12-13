@@ -1,7 +1,7 @@
 /* PSP GE display-list interpreter (control flow, state, matrices, CLUT) plus statistics.
  * Command semantics follow PPSSPP (GPU/GPUCommon.cpp, GPU/ge_constants.h, v1.20.4).
  * Drawing is done by rt_gesoft.c.
- * Project Bifrost: PRIM commands that follow each other directly are handed over as one run. */
+ * Project Aether: PRIM commands that follow each other directly are handed over as one run. */
 #include <stdio.h>
 #include <string.h>
 
