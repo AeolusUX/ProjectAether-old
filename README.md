@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/project-aether.png" alt="Project Aether logo" width="720">
+</p>
+
 # Project Aether
 
 An experimental native ARM64 handheld port of the God of War PSP recompilation for the R36S running dArkOS. The first target is the US ISO of Chains of Olympus (`UCUS98653`).
