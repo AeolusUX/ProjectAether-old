@@ -6,8 +6,6 @@
 
 A native ARM64 port of *God of War: Chains of Olympus* (PSP) for the R36S handheld. It runs the game as a recompiled native program instead of through a PSP emulator, and draws with OpenGL ES on the Mali-G31.
 
-It builds on [gow-psp-recomp v1.6.0](https://github.com/DrummingBird1/gow-psp-recomp/tree/0eef207548ad1c4c537d79dd8ad0e6de3b6d280b). This project adds the OpenGL ES renderer, changes to the runtime for the R36S, an ARM64 build that runs on a PC, and the Ports launcher.
-
 > **Not an official PortMaster port.** Project Aether is independent. It is not affiliated with, endorsed by, or distributed through PortMaster. It uses PortMaster's launcher conventions and controller mapping (`control.txt`) to start from the handheld's **Ports** menu. Please report problems in [this repository's issue tracker](../../issues).
 
 ## Status
@@ -74,6 +72,10 @@ You need your own copy of the game. The build also needs the game code generated
 Some code names, file names and settings still start with `bifrost`, the project's earlier name.
 
 Game images, extracted files, generated game code, saves and device logs are kept outside this repository.
+
+## Credits
+
+Project Aether builds on [gow-psp-recomp v1.6.0](https://github.com/DrummingBird1/gow-psp-recomp/tree/0eef207548ad1c4c537d79dd8ad0e6de3b6d280b). This project adds the OpenGL ES renderer, changes to the runtime for the R36S, an ARM64 build that runs on a PC, and the Ports launcher.
 
 ## License
 
