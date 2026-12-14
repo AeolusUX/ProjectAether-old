@@ -1,0 +1,38 @@
+# Project Aether settings.
+# Change them in the game (press FN, or L2 + R2 together), or here while the game is closed.
+
+# Frame rate and game speed at the top right of the screen: on or off
+show_fps=off
+
+# The shadows of characters on the ground: on or off
+shadows=off
+
+# The soft blur the game lays over its picture: on or off
+blur=on
+
+# thin: less of the thick smoke, where it slows the game down. full: all of it
+smoke=thin
+
+# 480x272: the PSP's own. 640x363: sharper, but slower
+# 1024x580 or 1280x725: smoother edges too, but much slower
+resolution=480x272
+
+# sharp, or smooth: softer pixel edges
+picture=sharp
+
+# original: the PSP's shape, with black bars. full: fills the screen, a little stretched
+screen=original
+
+# The game's volume: 0 to 100
+volume=100
+
+# Roll by pushing the right stick, as well as with L1 + R1 + left stick: on or off
+right_stick_roll=off
+
+# The buttons, by where they are: bottom, right, left, top, l1, r1, l2, r2, l3 or r3
+button_cross=bottom
+button_circle=right
+button_square=left
+button_triangle=top
+button_l=l1
+button_r=r1

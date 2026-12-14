@@ -11,6 +11,7 @@ if [ $# -lt 3 ] || [ ! -x "$bin" ] || [ ! -f "$input" ]; then
   echo "usage: $0 TAG BINARY INPUT [END_FRAME] [GAME ARGS...]"; exit 2
 fi
 shift 3; [ $# -gt 0 ] && shift
+export BIFROST_OSD=${BIFROST_OSD:-1}  # tests show the frame rate, as it costs a little time too
 if pgrep -x native-best >/dev/null; then echo "the game is being played: not started"; exit 3; fi
 gpu=$(ls -d /sys/class/devfreq/*gpu* | head -1)
 if [ "${GPU_MAX:-0}" -gt 520000000 ]; then echo "GPU_MAX is above 520 MHz"; exit 2; fi

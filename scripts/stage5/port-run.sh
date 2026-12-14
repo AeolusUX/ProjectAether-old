@@ -5,6 +5,7 @@ tag=$1 end=$2; shift 2
 pgrep -x native-best >/dev/null && { echo "the game is being played"; exit 3; }
 rm -f $tag.done $tag-frames.csv $tag-frames-run.txt
 for i in $(seq 60); do [ "$(cat /sys/class/thermal/thermal_zone0/temp)" -le 66000 ] && break; sleep 5; done
+export BIFROST_OSD=${BIFROST_OSD:-1}  # shown in tests; off by default in the port's settings.txt
 export BIFROST_TEST_ARGS="--perf-csv $tag-frames.csv --record-input $tag-recorded.txt $*"
 sudo -n systemctl stop emulationstation; sleep 2
 trap 'sudo -n /usr/local/bin/perfnorm >/dev/null 2>&1; sudo -n systemctl start emulationstation; echo done >$tag.done' EXIT

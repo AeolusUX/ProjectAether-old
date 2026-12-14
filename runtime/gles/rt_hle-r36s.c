@@ -146,6 +146,18 @@ static void hle_DisplaySetFrameBuf(RtCtx *c) {
         static uint64_t o_real, o_now, o_n;
         uint64_t real = rt_frames_host_us();
         o_n++;
+        extern volatile int bifrost_was_paused;
+        const int paused = bifrost_was_paused;
+        if (paused) { bifrost_was_paused = 0; o_real = 0; }
+        /* what a player sees as a freeze, for the log */
+        static uint64_t last;
+        if (last && !paused && real - last > 250000) {
+            int t = 0;
+            FILE *tf = fopen("/sys/class/thermal/thermal_zone0/temp", "r");
+            if (tf) { if (fscanf(tf, "%d", &t) != 1) t = 0; fclose(tf); }
+            printf("[slow] frame %llu took %llu ms, chip at %d C\n", (unsigned long long)g_frames, (unsigned long long)((real - last) / 1000), t / 1000);
+        }
+        last = real;
         if (!o_real) { o_real = real; o_now = k_now; o_n = 0; }
         else if (real - o_real >= 1000000) {
             bifrost_osd_fps = (int)((o_n * 1000000 + (real - o_real) / 2) / (real - o_real));
@@ -228,7 +240,9 @@ static void hle_DisplaySetFrameBuf(RtCtx *c) {
             /* Scenes too heavy for 30 fps settle at a steady 20 (what the game itself keeps on a PSP in its big
              * fights) instead of mixing frames of 33, 50 and 67 ms: with 4 of the last 12 frames late every
              * frame gets 3 vblanks, until they have been ready in time for 30 fps for a while. When 30 fps
-             * then fails again soon, the next try comes later. BIFROST_PACE_MIX=1: the mix. */
+             * then fails again soon, the next try comes later. Within 6 s of a movie 8 such frames are enough:
+             * the camera move after the intro has a second of heavy blur, and stayed at 20 fps for as long
+             * again. (In fights that made the pace less steady.) BIFROST_PACE_MIX=1: the mix. */
             static int mix = -1, steady, run, need = 24, since = 1000;
             static uint32_t lates;
             if (mix < 0) mix = old || getenv("BIFROST_PACE_MIX") != NULL;
@@ -244,7 +258,7 @@ static void hle_DisplaySetFrameBuf(RtCtx *c) {
             } else {
                 if (slack >= (int64_t)VBLANK_US + 2000) run++;
                 else run = run > 4 ? run - 4 : 0;
-                if (run >= need) { steady = 0; lates = 0; since = 0; }
+                if (run >= (need == 24 && m_seen && now - m_now < 6000000 ? 8 : need)) { steady = 0; lates = 0; since = 0; }
             }
             if (steady && nv < 3) nv = 3;
         }

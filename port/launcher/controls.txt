@@ -1,0 +1,9 @@
+# The buttons of the game, in the PlayStation layout (the game's --controls file).
+# PortMaster names the face buttons after the letters on them: b is the bottom one, a the right one,
+# y the left one, x the top one. L2 + R2 together open the settings menu, so L and R are L1 and R1 only.
+cross = Z, pad:b
+circle = X, pad:a
+square = A, pad:y
+triangle = S, pad:x
+l = Q, pad:leftshoulder
+r = W, pad:rightshoulder

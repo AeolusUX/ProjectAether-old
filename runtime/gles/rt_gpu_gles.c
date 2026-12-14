@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 /* Project Aether: the pinned runtime's hardware renderer interface (rt_gpu.h) on OpenGL ES 3.0,
  * for handhelds without a usable Vulkan driver (the R36S Mali-G31 on dArkOS).
  *
@@ -16,6 +17,10 @@
 #include <stddef.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -29,6 +34,7 @@
 #include "gl_proxy.h"       /* after the GL and SDL headers: GL calls go through gl_proxy.c */
 #include "gl_proxy_core.h"
 #include "bifrost_timeline.h"
+#include "bifrost_menu.h"
 
 /* the per-draw timers (the report's per-frame breakdown) only with BIFROST_GPU_TIMING set: a
  * clock read for each of thousands of draws a frame costs several ms */
@@ -105,6 +111,8 @@ typedef struct {
     uint32_t addr, pitch;
     int bpp, fmt, w, h;
     int ux0, uy0, ux1, uy1;    /* area drawn or uploaded: [ux0, ux1) x [uy0, uy1) */
+    float k;                   /* stored at k times the PSP's resolution (BIFROST_RES); everything else here counts PSP pixels */
+    int pw, ph;                /* stored size */
     GLuint tex, ds, fbo;
     uint64_t seq;
     uint32_t version;
@@ -115,7 +123,8 @@ typedef struct {
     int stencil_dirty;
 } Target;
 float bifrost_lodslope;  /* GE_CMD_TEXLODSLOPE of the draw, set by rt_gesoft's gpu_setup */
-typedef struct { uint64_t key; GLuint tex; int w, h, levels; uint64_t used; } TexEntry;
+static void hd_open(void);
+typedef struct { uint64_t key; GLuint tex; int w, h, levels; uint64_t used; int hd, hd_asked, hd_levels; GLuint hd_tex; } TexEntry;  /* hd: 1 + its place in the texture pack; 0: not in it */
 typedef struct { GLuint tex, fbo; int w, h, busy, target, x, y; uint32_t version; uint64_t used; } Snap;
 typedef struct { uint32_t key; GLuint s; } Samp;
 
@@ -582,7 +591,7 @@ static GLuint compile(GLenum stage, const char *src) {
 }
 
 static uint64_t g_link_ns, g_links, g_texup_ns;  /* for the slow list report */
-static uint64_t g_links_cached;
+static uint64_t g_links_cached, g_links_later;
 static GLuint link_program_impl(const char *vs_src, const char *fs_src);
 
 /* Compiled programs are kept on disk: the Mali driver takes about 0.4 s for each, which stopped the
@@ -678,6 +687,25 @@ static GLuint link_program(const char *vs_src, const char *fs_src) {
     g_link_ns += SDL_GetTicksNS() - t0;
     g_links++;
     return p;
+}
+/* on the shader thread: the program goes into the cache */
+static int build_into_cache(const char *vs_src, const char *fs_src, const char *path, uint64_t key) {
+    GLuint p = link_program_impl(vs_src, fs_src);
+    if (!p) return 0;
+    cache_store(path, key, p);
+    glDeleteProgram(p);
+    return access(path, R_OK) == 0;
+}
+/* link_program without the wait: when the program is not in the cache it is built on the shader thread,
+ * and *state stays 1 until that is done. The caller asks again, and draws with the uber program meanwhile. */
+static GLuint link_program_later(const char *vs_src, const char *fs_src, int *state) {
+    const char *dir = cache_dir();
+    if (!dir) return link_program(vs_src, fs_src);
+    const uint64_t key = cache_key(vs_src, fs_src);
+    char path[560];
+    snprintf(path, sizeof(path), "%.500s/%016llx.bin", dir, (unsigned long long)key);
+    if (access(path, R_OK) != 0 && px_build(build_into_cache, vs_src, fs_src, path, key, state)) { g_links_later++; return 0; }
+    return link_program(vs_src, fs_src);
 }
 static GLuint link_program_impl(const char *vs_src, const char *fs_src) {
     GLuint vs = compile(GL_VERTEX_SHADER, vs_src), fs = compile(GL_FRAGMENT_SHADER, fs_src), p = 0;
@@ -911,6 +939,7 @@ int rt_gpu_init(void *window, const char *driver) {
     glDisable(GL_CULL_FACE);
     g_tex = calloc(TEX_SLOTS, sizeof(TexEntry));
     if (!g_tex) return 0;
+    hd_open();
     check_gl("init");
     g_on = 1;
     printf("[gpu] OpenGL ES renderer: %s, %s (%s)\n", (const char *)glGetString(GL_RENDERER), (const char *)glGetString(GL_VERSION),
@@ -964,6 +993,132 @@ static void upload_rect(GLuint tex, int x, int y, int w, int h, uint32_t addr, u
     g_st.upload_bytes += (uint64_t)w * h * 4;
 }
 
+/* A target stored larger than the PSP's: pixels go through a texture of the PSP's size, scaled on the GPU */
+volatile int bifrost_res_w = 480;  /* from the settings; BIFROST_RES overrides it. Takes effect at the next picture */
+static float res_k(void) {
+    static int env = -1;
+    if (env < 0) { const char *e = getenv("BIFROST_RES"); env = e ? atoi(e) : 0; }
+    int w = env ? env : bifrost_res_w;
+    return w > 480 && w <= 1920 ? (float)w / 480.0f : 1.0f;
+}
+static void phys(const Target *t, int x, int y, int w, int h, int *o) {
+    o[0] = (int)lroundf((float)x * t->k); o[1] = (int)lroundf((float)y * t->k);
+    o[2] = (int)lroundf((float)(x + w) * t->k) - o[0]; o[3] = (int)lroundf((float)(y + h) * t->k) - o[1];
+}
+static void scissor(const Target *t, int x, int y, int w, int h) {
+    int o[4];
+    phys(t, x, y, w, h, o);
+    glScissor(o[0], o[1], o[2], o[3]);
+}
+static GLuint g_one_tex, g_one_fbo;
+static void one_to_one(void) {
+    if (g_one_tex) return;
+    glGenTextures(1, &g_one_tex);
+    glBindTexture(GL_TEXTURE_2D, g_one_tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 512, 512);
+    glGenFramebuffers(1, &g_one_fbo);
+    bind_fb(g_one_fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_one_tex, 0);
+}
+/* from fbo (PSP pixels) into rectangle (x, y, w, h) of t, or back */
+static void blit_scaled(GLuint fbo, int fx, int fy, const Target *t, int x, int y, int w, int h, int back) {
+    int o[4];
+    phys(t, x, y, w, h, o);
+    g_bound_fbo = -1;
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, back ? t->fbo : fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, back ? fbo : t->fbo);
+    glDisable(GL_SCISSOR_TEST);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    if (back) glBlitFramebuffer(o[0], o[1], o[0] + o[2], o[1] + o[3], fx, fy, fx + w, fy + h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    else glBlitFramebuffer(fx, fy, fx + w, fy + h, o[0], o[1], o[0] + o[2], o[1] + o[3], GL_COLOR_BUFFER_BIT, GL_LINEAR);
+    bind_fb(0);
+}
+static void upload_target(const Target *t, int x, int y, int w, int h, uint32_t addr, uint32_t pitch, int fmt) {
+    if (t->k == 1.0f) { upload_rect(t->tex, x, y, w, h, addr, pitch, fmt); return; }
+    flush();
+    one_to_one();
+    upload_rect(g_one_tex, 0, 0, w, h, addr, pitch, fmt);
+    blit_scaled(g_one_fbo, 0, 0, t, x, y, w, h, 0);
+}
+
+/* the size of a target, and of what stores it: only the two pictures the game shows in turn are larger.
+ * 276 rows are a multiple of 3 and 4, for a whole number of pixels at 640 */
+static void target_size(Target *t) {
+    t->w = imax(1, imin(1024, (int)(t->pitch / (uint32_t)t->bpp)));
+    uint32_t rows = t->addr >= VRAM_LO && t->addr < VRAM_HI ? (VRAM_HI - t->addr) / t->pitch : 512;
+    t->h = rows > 512 ? 512 : rows < 1 ? 1 : (int)rows;
+    t->k = 1.0f;
+    if (t->bpp == 4 && t->pitch == 2048 && ((t->addr & 0x1FFFFF) == 0 || (t->addr & 0x1FFFFF) == 0x8C000) && res_k() > 1.0f) { t->k = res_k(); t->w = DISP_W; t->h = 276; }
+    t->pw = (int)lroundf((float)t->w * t->k);
+    t->ph = (int)lroundf((float)t->h * t->k);
+}
+static int target_storage(Target *t) {
+    glGenTextures(1, &t->tex);
+    glBindTexture(GL_TEXTURE_2D, t->tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, t->pw, t->ph);
+    glGenRenderbuffers(1, &t->ds);
+    glBindRenderbuffer(GL_RENDERBUFFER, t->ds);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, t->pw, t->ph);
+    glGenFramebuffers(1, &t->fbo);
+    bind_fb(t->fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t->ds);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (st != GL_FRAMEBUFFER_COMPLETE) {
+        fprintf(stderr, "[gpu] render target %08X (%dx%d): framebuffer status 0x%04X\n", t->addr, t->pw, t->ph, st);
+        glDeleteFramebuffers(1, &t->fbo); g_bound_fbo = -1;
+        glDeleteRenderbuffers(1, &t->ds);
+        glDeleteTextures(1, &t->tex);
+        return 0;
+    }
+    /* depth 0 and stencil 0, as the SDL GPU renderer clears a new depth-stencil buffer */
+    glDisable(GL_SCISSOR_TEST);
+    glDepthMask(GL_TRUE);
+    glStencilMask(0xFF);
+    glClearDepthf(0.0f);
+    glClearStencil(0);
+    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    return 1;
+}
+/* After a picture: the resolution setting may have changed. The targets it is about get new storage, with
+ * the picture they hold. The window's thread may still be showing the old one: it goes a few frames later. */
+static void resolve(int ti);
+static void follow_resolution(void) {
+    static struct { GLuint tex; uint64_t frame; } old[16];
+    static int n_old;
+    for (int i = 0; i < n_old;) if (g_frame > old[i].frame + 8) { glDeleteTextures(1, &old[i].tex); old[i] = old[--n_old]; } else i++;
+    for (int i = 0; i < g_ntargets; i++) {
+        Target *t = &g_targets[i], o;
+        if (t->pitch != 2048 || t->bpp != 4) continue;
+        o = *t;
+        target_size(&o);
+        if (o.k == t->k || n_old == 16) continue;
+        resolve(i);
+        flush();
+        o = *t;
+        target_size(t);
+        if (!target_storage(t)) { *t = o; return; }
+        int w = imin(o.w, t->w), h = imin(o.h, t->h), a[4], b[4];
+        phys(&o, 0, 0, w, h, a);
+        phys(t, 0, 0, w, h, b);
+        g_bound_fbo = -1;
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, o.fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t->fbo);
+        glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        glBlitFramebuffer(0, 0, a[2], a[3], 0, 0, b[2], b[3], GL_COLOR_BUFFER_BIT, GL_LINEAR);
+        bind_fb(0);
+        glDeleteFramebuffers(1, &o.fbo); g_bound_fbo = -1;
+        glDeleteRenderbuffers(1, &o.ds);
+        old[n_old].tex = o.tex; old[n_old++].frame = g_frame;
+        t->ux1 = imin(t->ux1, t->w); t->uy1 = imin(t->uy1, t->h);
+        t->zc_frame = 0;
+        t->version++;
+        g_state_epoch++;
+        printf("[gpu] target %08X is now %dx%d\n", t->addr, t->pw, t->ph);
+    }
+    check_gl("resolution");
+}
+
 static int new_target(uint32_t addr, uint32_t pitch, int bpp, int fmt) {
     g_state_epoch++;
     if (g_ntargets == MAX_TARGETS) {
@@ -978,37 +1133,11 @@ static int new_target(uint32_t addr, uint32_t pitch, int bpp, int fmt) {
     t->pitch = pitch;
     t->bpp = bpp;
     t->fmt = fmt;
-    t->w = imax(1, imin(1024, (int)(pitch / (uint32_t)bpp)));
-    uint32_t rows = addr >= VRAM_LO && addr < VRAM_HI ? (VRAM_HI - addr) / pitch : 512;
-    t->h = rows > 512 ? 512 : rows < 1 ? 1 : (int)rows;
+    target_size(t);
     t->ux0 = t->uy0 = 1 << 30;
-    glGenTextures(1, &t->tex);
-    glBindTexture(GL_TEXTURE_2D, t->tex);
-    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, t->w, t->h);
-    glGenRenderbuffers(1, &t->ds);
-    glBindRenderbuffer(GL_RENDERBUFFER, t->ds);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, t->w, t->h);
-    glGenFramebuffers(1, &t->fbo);
-    bind_fb(t->fbo);
-    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t->tex, 0);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, t->ds);
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-    if (st != GL_FRAMEBUFFER_COMPLETE) {
-        fprintf(stderr, "[gpu] render target %08X (%dx%d): framebuffer status 0x%04X\n", addr, t->w, t->h, st);
-        glDeleteFramebuffers(1, &t->fbo); g_bound_fbo = -1;
-        glDeleteRenderbuffers(1, &t->ds);
-        glDeleteTextures(1, &t->tex);
-        return -1;
-    }
-    /* depth 0 and stencil 0, as the SDL GPU renderer clears a new depth-stencil buffer */
-    glDisable(GL_SCISSOR_TEST);
-    glDepthMask(GL_TRUE);
-    glStencilMask(0xFF);
-    glClearDepthf(0.0f);
-    glClearStencil(0);
-    glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    if (!target_storage(t)) return -1;
     /* start from what is in memory: an image the CPU or a transfer put there before any draw */
-    upload_rect(t->tex, 0, 0, t->w, t->h, addr, pitch, fmt);
+    upload_target(t, 0, 0, t->w, t->h, addr, pitch, fmt);
     t->mem_hash = display_hash(t);
     g_st.targets++;
     return g_ntargets++;
@@ -1080,7 +1209,7 @@ int rt_gpu_texture_is_target(uint32_t addr, uint32_t pitch, int bpp) {
 /* --- immediate GL helpers ------------------------------------------------------------ */
 static void bind_target(const Target *t) {
     bind_fb(t->fbo);
-    set_vp(0, 0, t->w, t->h);
+    set_vp(0, 0, t->pw, t->ph);
 }
 
 /* a quad over [x0, x1) x [y0, y1) of target t in one colour (shader clear mode), with the GL
@@ -1113,7 +1242,7 @@ static void resolve_impl(int ti) {
     if (t->ux1 <= t->ux0 || t->uy1 <= t->uy0) return;
     bind_target(t);
     glEnable(GL_SCISSOR_TEST);
-    glScissor(t->ux0, t->uy0, t->ux1 - t->ux0, t->uy1 - t->uy0);
+    scissor(t, t->ux0, t->uy0, t->ux1 - t->ux0, t->uy1 - t->uy0);
     glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_TRUE);
     glDepthMask(GL_FALSE);
     glStencilMask(0);
@@ -1195,7 +1324,8 @@ static GLuint snapshot(int ti, int x, int y, int w, int h) {
     p->version = t->version;
     p->x = x;
     p->y = y;
-    {
+    if (t->k != 1.0f) blit_scaled(p->fbo, 0, 0, t, x, y, imin(w, t->w - x), imin(h, t->h - y), 1);
+    else {
         uint64_t c0 = tns();
         bind_fb(p->fbo);
         set_vp(0, 0, w, h);
@@ -1215,6 +1345,276 @@ static GLuint snapshot(int ti, int x, int y, int w, int h) {
     }
     g_st.snapshots++;
     return p->tex;
+}
+
+/* --- the player's texture pack -------------------------------------------------------------
+ * BIFROST_HD: a folder the player may put one in; with nothing in it the game uses its own textures. Either
+ *   a .aether file, made from a PPSSPP texture pack by tools/hdpack (loads faster): a table of the pack's names
+ *   (pack_hash, rt_gesoft) sorted by name, then ETC2 textures with all their levels; or
+ *   the pack as it is: textures.ini and its .dds (DXT5) or .png files, also inside a folder UCUS98653.
+ * A texture starts as the game's own; when it
+ * is drawn and the pack has it, a thread reads the larger one and it takes over a few frames later, so the
+ * game never waits for the card. */
+int bifrost_hd_found;          /* there is a pack */
+uint32_t bifrost_pack_name;    /* of the texture uploaded next */
+typedef struct { uint32_t name, kind; uint16_t w, h; uint32_t size; uint64_t off; } HdTex;  /* kind: 1 no alpha, 2 alpha; its number of levels << 8 */
+static HdTex *hd_dir;
+static uint32_t hd_n;
+static int hd_fd = -1;
+#define HD_Q 256
+static struct HdJob { uint64_t key; int at; void *data; int w, h, nl, bs; GLenum fmt; } hd_q[HD_Q];
+static char **hd_file;  /* a pack as it is: each texture's file */
+static unsigned hd_in, hd_read, hd_out;  /* asked for, read, taken */
+static pthread_mutex_t hd_m = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t hd_c = PTHREAD_COND_INITIALIZER;
+static unsigned hd_count;
+static void hd_dxt5(const uint8_t *b, uint8_t o[16][4]) {
+    int a[8] = { b[0], b[1] }, c[4][3];
+    if (a[0] > a[1]) for (int i = 1; i < 7; i++) a[i + 1] = ((7 - i) * a[0] + i * a[1]) / 7;
+    else { for (int i = 1; i < 5; i++) a[i + 1] = ((5 - i) * a[0] + i * a[1]) / 5; a[6] = 0; a[7] = 255; }
+    uint64_t ab = 0;
+    for (int i = 0; i < 6; i++) ab |= (uint64_t)b[2 + i] << 8 * i;
+    for (int i = 0; i < 2; i++) {
+        const int v = b[8 + 2 * i] | b[9 + 2 * i] << 8, r = v >> 11, g = v >> 5 & 63, l = v & 31;
+        c[i][0] = r << 3 | r >> 2; c[i][1] = g << 2 | g >> 4; c[i][2] = l << 3 | l >> 2;
+    }
+    for (int k = 0; k < 3; k++) { c[2][k] = (2 * c[0][k] + c[1][k]) / 3; c[3][k] = (c[0][k] + 2 * c[1][k]) / 3; }
+    for (int i = 0; i < 16; i++) {
+        const int q = b[12 + i / 4] >> 2 * (i & 3) & 3;
+        for (int k = 0; k < 3; k++) o[i][k] = (uint8_t)c[q][k];
+        o[i][3] = (uint8_t)a[ab >> 3 * i & 7];
+    }
+}
+static size_t hd_chain(uint32_t w, uint32_t h, int *nl) {  /* bytes of all levels */
+    size_t all = 0;
+    for (*nl = 0;; w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1) { all += (size_t)w * h * 4; ++*nl; if (w == 1 && h == 1) return all; }
+}
+/* out: room for all levels, the largest filled in. Makes the others; those over 512 pixels are dropped */
+static void hd_finish(struct HdJob *j, uint8_t *out, uint32_t w, uint32_t h, int nl, size_t all) {
+    uint8_t *s = out;
+    for (uint32_t x = w, y = h; x > 1 || y > 1;) {
+        uint8_t *q = s + (size_t)x * y * 4;
+        const uint32_t nx = x > 1 ? x / 2 : 1, ny = y > 1 ? y / 2 : 1, dx = x > 1, dy = y > 1;
+        for (uint32_t v = 0; v < ny; v++) for (uint32_t u = 0; u < nx; u++) {
+            const uint8_t *p[4] = { s + ((size_t)(v << dy) * x + (u << dx)) * 4 };
+            p[1] = p[0] + 4 * dx; p[2] = p[0] + (size_t)4 * x * dy; p[3] = p[2] + 4 * dx;
+            uint32_t sum[4] = { 0 };
+            for (int i = 0; i < 4; i++) { const uint32_t al = p[i][3] + 1u; for (int k = 0; k < 3; k++) sum[k] += p[i][k] * al; sum[3] += al; }
+            uint8_t *t = q + ((size_t)v * nx + u) * 4;
+            for (int k = 0; k < 3; k++) t[k] = (uint8_t)(sum[k] / sum[3]);
+            t[3] = (uint8_t)((sum[3] - 4 + 2) / 4);
+        }
+        s = q; x = nx; y = ny;
+    }
+    size_t skip = 0;
+    for (; w > 512 || h > 512; nl--) { skip += (size_t)w * h * 4; w = w > 1 ? w / 2 : 1; h = h > 1 ? h / 2 : 1; }
+    if (skip) {
+        memmove(out, out + skip, all - skip);
+        uint8_t *less = realloc(out, all - skip);
+        if (less) out = less;
+    }
+    j->w = (int)w; j->h = (int)h; j->nl = nl; j->bs = 0; j->fmt = GL_RGBA8;
+    j->data = out;
+}
+static void hd_read_png(struct HdJob *j, const char *path) {
+    SDL_Surface *f = SDL_LoadPNG(path), *s = f ? SDL_ConvertSurface(f, SDL_PIXELFORMAT_RGBA32) : NULL;
+    if (s && s->w > 0 && s->h > 0 && s->w <= 4096 && s->h <= 4096) {
+        int nl;
+        const size_t all = hd_chain((uint32_t)s->w, (uint32_t)s->h, &nl);
+        uint8_t *out = malloc(all);
+        for (int y = 0; out && y < s->h; y++) memcpy(out + (size_t)y * (size_t)s->w * 4, (const uint8_t *)s->pixels + (size_t)y * (size_t)s->pitch, (size_t)s->w * 4);
+        if (out) hd_finish(j, out, (uint32_t)s->w, (uint32_t)s->h, nl, all);
+    }
+    SDL_DestroySurface(s);
+    SDL_DestroySurface(f);
+}
+/* a .dds file: from its first level of at most 512 pixels */
+static void hd_read_dds(struct HdJob *j, const char *path) {
+    uint8_t d[128], *in = NULL, *out = NULL;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    if (pread(fd, d, 128, 0) != 128 || memcmp(d, "DDS ", 4) || memcmp(d + 84, "DXT5", 4)) goto end;
+    uint32_t h, w, mips;
+    memcpy(&h, d + 12, 4); memcpy(&w, d + 16, 4); memcpy(&mips, d + 28, 4);
+    if (!w || !h || w > 8192 || h > 8192) goto end;
+    off_t at = 128;
+    for (; (w > 512 || h > 512) && mips > 1; mips--) {
+        at += (off_t)((w + 3) / 4) * ((h + 3) / 4) * 16;
+        w = w > 1 ? w / 2 : 1; h = h > 1 ? h / 2 : 1;
+    }
+    const size_t n = (size_t)((w + 3) / 4) * ((h + 3) / 4) * 16;
+    size_t got = 0;
+    int nl;
+    const size_t all = hd_chain(w, h, &nl);
+    if (!(in = malloc(n)) || !(out = malloc(all))) goto end;
+    while (got < n) { ssize_t r = pread(fd, in + got, n - got, at + (off_t)got); if (r <= 0) goto end; got += (size_t)r; }
+    const uint8_t *b = in;
+    for (uint32_t y = 0; y < h; y += 4) for (uint32_t x = 0; x < w; x += 4, b += 16) {
+        uint8_t o[16][4];
+        hd_dxt5(b, o);
+        for (uint32_t i = 0; i < 16; i++) if (x + (i & 3) < w && y + (i >> 2) < h) memcpy(out + ((size_t)(y + (i >> 2)) * w + x + (i & 3)) * 4, o[i], 4);
+    }
+    hd_finish(j, out, w, h, nl, all);
+    out = NULL;
+end:
+    free(in);
+    free(out);
+    close(fd);
+}
+static void hd_read_packed(struct HdJob *j) {
+    const HdTex *t = &hd_dir[j->at];
+    char *d = malloc(t->size);
+    size_t n = 0;
+    while (d && n < t->size) {
+        ssize_t r = pread(hd_fd, d + n, t->size - n, (off_t)(t->off + n));
+        if (r <= 0) { free(d); return; }
+        n += (size_t)r;
+    }
+    const int alpha = (t->kind & 255) != 1;
+    j->w = t->w; j->h = t->h; j->nl = (int)(t->kind >> 8); j->bs = alpha ? 16 : 8;
+    j->fmt = alpha ? GL_COMPRESSED_RGBA8_ETC2_EAC : GL_COMPRESSED_RGB8_ETC2;
+    j->data = d;
+}
+static void *hd_thread(void *u) {
+    (void)u;
+    for (;;) {
+        pthread_mutex_lock(&hd_m);
+        while (hd_read == hd_in) pthread_cond_wait(&hd_c, &hd_m);
+        struct HdJob *j = &hd_q[hd_read % HD_Q];
+        pthread_mutex_unlock(&hd_m);
+        if (hd_file) {
+            const char *p = hd_file[j->at];
+            if (!strcasecmp(p + strlen(p) - 4, ".png")) hd_read_png(j, p); else hd_read_dds(j, p);
+        }
+        else hd_read_packed(j);
+        pthread_mutex_lock(&hd_m);
+        hd_read++;
+        pthread_mutex_unlock(&hd_m);
+    }
+    return NULL;
+}
+static int hd_start(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, hd_thread, NULL)) return 0;
+    pthread_detach(th);
+    bifrost_hd_found = 1;
+    printf("[gpu] texture pack: %u textures\n", hd_n);
+    return 1;
+}
+static int hd_by_name(const void *a, const void *b) {  /* the same name twice: the later line first */
+    const HdTex *x = a, *y = b;
+    return x->name != y->name ? (x->name < y->name ? -1 : 1) : x->off > y->off ? -1 : 1;
+}
+static int hd_open_ini(const char *dir) {  /* 1: there was one */
+    char path[1024], l[1024];
+    snprintf(path, sizeof path, "%s/textures.ini", dir);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    char **file = NULL;
+    uint32_t n = 0, cap = 0, m = 0;
+    int quick = 0;
+    while (fgets(l, sizeof l, f)) {
+        char key[32], val[768], hash[16];
+        if (sscanf(l, " hash = %15[a-z0-9]", hash) == 1) quick = !strcmp(hash, "quick");
+        if (sscanf(l, " %31[0-9a-fA-F] = %767[^#\r\n]", key, val) != 2 || strlen(key) != 24) continue;
+        size_t k = strlen(val);
+        while (k && (val[k - 1] == ' ' || val[k - 1] == '\t')) val[--k] = 0;
+        for (char *c = val; *c; c++) if (*c == '\\') *c = '/';
+        if (k < 5 || (strcasecmp(val + k - 4, ".dds") && strcasecmp(val + k - 4, ".png")) || val[0] == '/' || strstr(val, "..") || n >= 100000) continue;
+        if (n == cap) {
+            cap = cap ? cap * 2 : 1024;
+            hd_dir = realloc(hd_dir, cap * sizeof(HdTex));
+            file = realloc(file, cap * sizeof(char *));
+            if (!hd_dir || !file) { fclose(f); return 1; }
+        }
+        snprintf(path, sizeof path, "%s/%s", dir, val);
+        hd_dir[n] = (HdTex){ .name = (uint32_t)strtoul(key + 16, NULL, 16), .off = n };
+        file[n++] = strdup(path);
+    }
+    fclose(f);
+    if (!n || !quick) { fprintf(stderr, "[gpu] %s/textures.ini: %s\n", dir, n ? "only packs with hash = quick work" : "no .dds or .png textures in it"); return 1; }
+    qsort(hd_dir, n, sizeof(HdTex), hd_by_name);
+    if (!(hd_file = malloc(n * sizeof(char *)))) return 1;
+    for (uint32_t i = 0; i < n; i++) if (!m || hd_dir[m - 1].name != hd_dir[i].name) { hd_file[m] = file[hd_dir[i].off]; hd_dir[m++] = hd_dir[i]; }
+    free(file);
+    hd_n = m;
+    hd_start();
+    return 1;
+}
+static void hd_open(void) {
+    const char *path = getenv("BIFROST_HD");
+    char found[1024] = "";
+    DIR *dp = path ? opendir(path) : NULL;
+    if (dp) {
+        for (struct dirent *e; (e = readdir(dp));) {
+            const size_t k = strlen(e->d_name);
+            if (k > 7 && e->d_name[0] != '.' && !strcasecmp(e->d_name + k - 7, ".aether") && !found[0]) snprintf(found, sizeof found, "%s/%s", path, e->d_name);
+        }
+        closedir(dp);
+        if (!found[0]) {
+            snprintf(found, sizeof found, "%s/UCUS98653", path);
+            if (!hd_open_ini(path)) hd_open_ini(found);
+            return;
+        }
+        path = found;
+    }
+    uint32_t hd[4];
+    struct stat st;
+    if (!path || (hd_fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) return;
+    if (fstat(hd_fd, &st) || pread(hd_fd, hd, 16, 0) != 16 || hd[0] != 0x31585441 || hd[2] != sizeof(HdTex) || !hd[1] || hd[1] > 100000) goto bad;
+    hd_n = hd[1];
+    const size_t dir = hd_n * sizeof(HdTex);
+    if (!(hd_dir = malloc(dir)) || pread(hd_fd, hd_dir, dir, 16) != (ssize_t)dir) goto bad;
+    for (uint32_t i = 0; i < hd_n; i++) {
+        const HdTex *t = &hd_dir[i];
+        const int nl = (int)(t->kind >> 8), bs = (t->kind & 255) == 1 ? 8 : 16;
+        size_t n = 0;
+        if (nl < 1 || nl > 12 || !t->w || !t->h || t->w > 2048 || t->h > 2048 || (imax(t->w, t->h) >> (nl - 1)) < 1) goto bad;
+        for (int l = 0; l < nl; l++) n += (size_t)((imax(1, t->w >> l) + 3) / 4) * (size_t)((imax(1, t->h >> l) + 3) / 4) * (size_t)bs;
+        if (n != t->size || t->off + n > (uint64_t)st.st_size || (i && t->name <= hd_dir[i - 1].name)) goto bad;
+    }
+    if (hd_start()) return;
+bad:
+    fprintf(stderr, "[gpu] %s is not a texture pack this game can use\n", path);
+    close(hd_fd);
+    hd_fd = -1;
+}
+static int hd_find(uint32_t name) {  /* 1 + its place, or 0 */
+    uint32_t a = 0, b = bifrost_hd_found ? hd_n : 0;
+    while (a < b) { uint32_t m = (a + b) / 2; if (hd_dir[m].name < name) a = m + 1; else b = m; }
+    return bifrost_hd_found && a < hd_n && hd_dir[a].name == name ? (int)a + 1 : 0;
+}
+static void hd_ask(TexEntry *e) {
+    pthread_mutex_lock(&hd_m);
+    if (hd_in - hd_out < HD_Q) {
+        hd_q[hd_in % HD_Q] = (struct HdJob){ .key = e->key, .at = e->hd - 1 };
+        hd_in++;
+        e->hd_asked = 1;
+        pthread_cond_signal(&hd_c);
+    }
+    pthread_mutex_unlock(&hd_m);
+}
+static TexEntry *tex_slot(uint64_t key);
+static void hd_take(void) {  /* once a picture: what has been read, two at most */
+    if (!bifrost_hd_found) return;
+    for (int k = 0; k < 2; k++) {
+        pthread_mutex_lock(&hd_m);
+        const int any = hd_out != hd_read;
+        struct HdJob j = hd_q[hd_out % HD_Q];
+        pthread_mutex_unlock(&hd_m);
+        if (!any) return;
+        TexEntry *e = tex_slot(j.key);
+        if (e->key == j.key && !e->hd_tex && j.data) {
+            glGenTextures(1, &e->hd_tex);
+            px_texture_compressed(e->hd_tex, j.fmt, j.w, j.h, j.nl, j.bs, j.data);
+            e->hd_levels = j.nl;
+            hd_count++;
+            g_state_epoch++;
+        } else free(j.data);
+        pthread_mutex_lock(&hd_m);
+        hd_out++;
+        pthread_mutex_unlock(&hd_m);
+    }
 }
 
 /* --- textures ------------------------------------------------------------------------ */
@@ -1260,6 +1660,9 @@ void rt_gpu_texture_upload(uint64_t key, int w, int h, int levels, const uint32_
         g_st.upload_bytes += (uint64_t)lw * lh * 4;
     }
     e->key = key;
+    e->hd = hd_find(bifrost_pack_name);
+    e->hd_asked = 0;
+    e->hd_tex = 0;
     e->w = w;
     e->h = h;
     e->levels = nl;
@@ -1277,7 +1680,7 @@ static void evict_textures(void) {
     g_tex_count = 0;
     for (size_t i = 0; i < TEX_SLOTS; i++) {
         if (!old[i].key) continue;
-        if (g_frame - old[i].used > 300) { glDeleteTextures(1, &old[i].tex); continue; }
+        if (g_frame - old[i].used > 300) { glDeleteTextures(1, &old[i].tex); if (old[i].hd_tex) glDeleteTextures(1, &old[i].hd_tex); continue; }
         *tex_slot(old[i].key) = old[i];
         g_tex_count++;
     }
@@ -1345,7 +1748,7 @@ static GLenum map_factor(int f, int is_dst, uint32_t fix, int *uses_const) {
 /* --- specialised programs: the draw's fragment modes as constants (as PPSSPP generates shaders) --- */
 /* the uniform values last set in a program, to skip setting them again */
 typedef struct { float scr[2]; GLuint mode[4]; float env[3], fogcol[3], fixa[3], zr[4], uvx[4]; int valid; } UCache;
-typedef struct { uint32_t key; GLuint prog; Locs L; UCache u; } Prog;
+typedef struct { uint32_t key; GLuint prog; Locs L; UCache u; int state; } Prog;  /* state: see link_program_later */
 #define PROG_SLOTS 1024
 static Prog g_progs[PROG_SLOTS];
 static int g_nprogs;
@@ -1373,11 +1776,16 @@ static Prog *spec_program(const DrawState *s) {
     uint32_t h = (key * 2654435761u) >> 22;  /* 10 bits */
     for (uint32_t i = 0; i < PROG_SLOTS; i++) {
         Prog *p = &g_progs[(h + i) & (PROG_SLOTS - 1)];
-        if (p->key == key + 1) return p->prog ? p : NULL;
-        if (p->key) continue;
-        if (g_nprogs >= PROG_SLOTS / 2) return NULL;
-        g_nprogs++;
-        p->key = key + 1;
+        if (p->key == key + 1) {
+            if (p->prog) return p;
+            if (__atomic_load_n(&p->state, __ATOMIC_ACQUIRE) != 2) return NULL;
+            p->state = 0;  /* built: loaded below */
+        } else {
+            if (p->key) continue;
+            if (g_nprogs >= PROG_SLOTS / 2) return NULL;
+            g_nprogs++;
+            p->key = key + 1;
+        }
         static char fs[8192];
         int buf32 = s->hw && g_par_buf_mode;
         char mtd[24] = "";
@@ -1391,7 +1799,7 @@ static Prog *spec_program(const DrawState *s) {
                      "#version %s es\n%s#define MODE_X ((u_mode.x & ~64u) | %uu)\n#define MODE_Y u_mode.y\n#define MODE_Z %uu\n"
                      "#define LODC (u_zr.w > 0.5)\n#define LODS (u_zr.w > 1.5)\n%s",
                      buf32 ? "320" : "300", mtd, s->mode[0] & 64u, s->mode[2] & 7u, k_fs + strlen("#version 300 es\n"));
-        p->prog = link_program(s->hw ? g_hw_vs : k_vs, fs);
+        p->prog = link_program_later(s->hw ? g_hw_vs : k_vs, fs, &p->state);
         if (!p->prog) return NULL;
         use_prog(p->prog);
         glUniform1i(glGetUniformLocation(p->prog, "u_tex"), 0);
@@ -1417,7 +1825,7 @@ static void flush_impl(void) {
     bind_target(t);
     uint64_t q1 = tns();
     glEnable(GL_SCISSOR_TEST);
-    glScissor(s->sx, s->sy, s->sw, s->sh);
+    scissor(t, s->sx, s->sy, s->sw, s->sh);
     if (s->blend) {
         glEnable(GL_BLEND);
         glBlendEquationSeparate(s->beq, GL_FUNC_ADD);
@@ -1643,7 +2051,7 @@ static int build_state(const GpuDraw *d, const GpuVertex *v, DrawState *sp, int 
     s.target = ti;
     s.uvx[0] = s.uvx[1] = 1.0f;
     uint32_t extra = 0, wrap = 0;
-    int levels = 1;
+    int levels = 1, hd = 0;
     if (d->textured) {
         if (d->tex_target) {
             int tx = 0, ty = 0, si = target_for_texture(d->tex_addr, d->tex_pitch, d->tex_bpp, &tx, &ty);
@@ -1663,8 +2071,25 @@ static int build_state(const GpuDraw *d, const GpuVertex *v, DrawState *sp, int 
             if (d->tex_fmt == 0) extra |= F_TEXOPAQUE;
         } else {
             TexEntry *e = tex_slot(d->tex_key | 1);
-            if (e->key) { s.tex = e->tex; e->used = g_frame; levels = e->levels; }
+            if (e->key) {
+                s.tex = e->tex; e->used = g_frame; levels = e->levels;
+                if (e->hd) {
+                    if (e->hd_tex) { s.tex = e->hd_tex; hd = e->hd_levels; }
+                    else if (!e->hd_asked) hd_ask(e);
+                }
+            }
         }
+    }
+    if (hd) {  /* larger than the game's: always through its smaller copies, or it would glitter */
+        GpuDraw q = *d;
+        q.minf = q.magf = 1;
+        q.mipf = 0;
+        levels = hd;
+        s.sampler = sampler_for(&q, levels);
+        static float sharp = 1;
+        if (sharp > 0) { const char *q_ = getenv("BIFROST_HD_LOD"); sharp = q_ ? -fabsf((float)atof(q_)) : -0.5f; }
+        s.lod = sharp;
+        goto blending;
     }
     if (d->levels > 0 && d->levels < levels) levels = d->levels;
     s.sampler = s.tex ? sampler_for(d, levels) : g_point;
@@ -1675,6 +2100,7 @@ static int build_state(const GpuDraw *d, const GpuVertex *v, DrawState *sp, int 
         s.lod = off + 1.0f + log2f(bifrost_lodslope);
         s.lod_const = 2;
     } else s.lod = levels > 1 ? off : 0.0f;
+blending:;
     /* blending */
     int uses_a = 0, uses_b = 0, srcfix = 0;
     if (d->blend) {
@@ -1733,6 +2159,26 @@ static void draw_log(const GpuDraw *d, const GpuVertex *v, uint32_t n, int hw) {
     static uint32_t lf, lz, lfr, k;
     if (lfr != (uint32_t)g_frame) { lfr = (uint32_t)g_frame; k = 0; lf = lz = 0; }
     k++;
+    static int fx = -1;
+    if (fx < 0) fx = getenv("BIFROST_DRAWLOG_FX") != NULL;
+    static int all = -1;
+    if (all < 0) all = getenv("BIFROST_DRAWLOG_ALL") != NULL;
+    if (all) {  /* every draw: its texture and blending, and the area of its triangles on the screen when they are known */
+        double ar = 0;
+        for (uint32_t i = 0; v && i + 2 < n; i += 3) ar += fabs((double)(v[i + 1].x - v[i].x) * (v[i + 2].y - v[i].y) - (double)(v[i + 2].x - v[i].x) * (v[i + 1].y - v[i].y)) / 2;
+        printf("[all] %u %s fb%06X tex%08X %dx%d f%d blend%d %d/%d z%d n %u area %.0f\n", lfr, hw ? "hw" : "sw", d->fb_addr & 0xFFFFFF, d->textured ? d->tex_addr : 0, d->textured ? d->tex_w : 0, d->textured ? d->tex_h : 0, d->tex_fmt,
+               d->blend, d->bsrc, d->bdst, d->zwrite, n, ar);
+        return;
+    }
+    if (fx) {  /* only the passes that read a drawn buffer, or draw into one that is not shown */
+        if (!(d->textured && d->tex_target) && (d->fb_addr & 0x1FFFFF) % 0x8C000 == 0 && d->fb_stride == 512) return;
+        float a0 = 1e9f, b0 = 1e9f, a1 = -1e9f, b1 = -1e9f;
+        for (uint32_t i = 0; v && i < n; i++) { a0 = fminf(a0, v[i].x); a1 = fmaxf(a1, v[i].x); b0 = fminf(b0, v[i].y); b1 = fmaxf(b1, v[i].y); }
+        printf("[fxlog] %u #%u fb %08X/%u f%u <- %s%08X/%u %dx%d n %u box %.0f,%.0f-%.0f,%.0f sc %d,%d-%d,%d blend %d %d/%d col %02X%02X%02X%02X %s%s\n", lfr, k, d->fb_addr, d->fb_stride, d->fb_fmt,
+               d->textured ? d->tex_target ? "T" : "t" : "-", d->textured ? d->tex_addr : 0, d->textured ? d->tex_pitch : 0, d->textured ? d->tex_w : 0, d->textured ? d->tex_h : 0,
+               n, a0, b0, a1, b1, d->sx1, d->sy1, d->sx2, d->sy2, d->blend, d->bsrc, d->bdst, v ? v[0].c0[0] : 0, v ? v[0].c0[1] : 0, v ? v[0].c0[2] : 0, v ? v[0].c0[3] : 0, hw ? "hw " : "", d->flags & GPU_F_CLEAR ? "clear" : "");
+        return;
+    }
     int clr = (d->flags & GPU_F_CLEAR) != 0;
     if (!clr && d->fb_addr == lf && d->z_addr == lz && !(d->zfunc == 1 && d->zwrite)) return;
     lf = d->fb_addr; lz = d->z_addr;
@@ -1825,7 +2271,7 @@ static void draw_impl(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
                 uint32_t c = pixel_in(px, u->fmt);
                 bind_target(u);
                 glEnable(GL_SCISSOR_TEST);
-                glScissor(ux0, uy0, ux1 - ux0, uy1 - uy0);
+                scissor(u, ux0, uy0, ux1 - ux0, uy1 - uy0);
                 glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_FALSE);
                 glClearColor((c & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f, 0.0f);
                 glClear(GL_COLOR_BUFFER_BIT);
@@ -1835,7 +2281,28 @@ static void draw_impl(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
         }
     }
 }
+/* The game's two full-screen effects, every frame: it copies the picture into a 240x136 buffer and lays
+ * that back over the screen as 256 wobbling tiles (the blur), then takes the bright parts of the picture
+ * into the same buffer, softens them and adds them (the glow). bifrost_fx_off: 1 no blur, 2 no glow, 3 neither. */
+volatile int bifrost_fx_off;
+static int fx_left_out(const GpuDraw *d) {
+    static int env = -1, stage;
+    static uint64_t frame;
+    if (env < 0) { const char *e = getenv("BIFROST_NOFX"); env = e ? atoi(e) & 3 : 0; }
+    if (frame != g_frame) { frame = g_frame; stage = 0; }
+    if (!d->textured || !d->tex_target || d->fb_fmt != 3 || d->tex_bpp != 4) return 0;
+    int off = env | bifrost_fx_off, to = rt_gpu_shown_fb(d->fb_addr), from = rt_gpu_shown_fb(d->tex_addr);
+    if (!to && from) stage = d->blend ? 2 : stage == 2 ? 2 : 1;
+    static int lg = -1;
+    static uint64_t lf;
+    if (lg < 0) lg = getenv("BIFROST_FXLOG") != NULL;
+    if (lg && to && stage == 1 && lf != g_frame) { lf = g_frame; printf("[blur] %llu %06X %06X\n", (unsigned long long)g_frame, d->fixa & 0xFFFFFF, d->fixb & 0xFFFFFF); }
+    if (!off || !stage) return 0;
+    if (off == 3) return 1;
+    return off == 1 ? to && stage == 1 : stage == 2;
+}
 void rt_gpu_draw(const GpuDraw *d, const GpuVertex *v, uint32_t n) {
+    if (g_on && n && fx_left_out(d)) { g_st.fx_skipped++; return; }
     uint64_t t0 = tns();
     draw_impl(d, v, n);
     g_st.draw_ns += tns() - t0;
@@ -1873,6 +2340,10 @@ void rt_gpu_draw_hw(const GpuDraw *d, int cull, const float *params, uint32_t nv
                     const uint32_t *idx, uint32_t n_idx) {
     if (!g_on || !nv || !n_idx) return;
     draw_log(d, NULL, n_idx, 1);
+    /* BIFROST_DROP_HW=MIN,MAX: leaves out blended draws of so many indices, to see what they cost */
+    static int drop = -1, drop_max;
+    if (drop < 0) { const char *e = getenv("BIFROST_DROP_HW"); drop = e && sscanf(e, "%d,%d", &drop, &drop_max) == 2 ? drop : 0; }
+    if (drop && d->blend && d->bsrc == 2 && !d->zwrite && (int)n_idx >= drop && (int)n_idx <= drop_max) return;
     uint64_t t0 = tns();
     DrawState s;
     int ti, ox, oy, x1, y1, x2, y2;
@@ -1983,7 +2454,12 @@ static int download(int ti, int x, int y, int w, int h, uint32_t *out) {
     if (w <= 0 || h <= 0) return 0;
     flush();
     const Target *t = &g_targets[ti];
-    g_bound_fbo = -1, glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
+    if (t->k != 1.0f) {
+        one_to_one();
+        blit_scaled(g_one_fbo, 0, 0, t, x, y, w, h, 1);
+        g_bound_fbo = -1, glBindFramebuffer(GL_READ_FRAMEBUFFER, g_one_fbo);
+        x = y = 0;
+    } else g_bound_fbo = -1, glBindFramebuffer(GL_READ_FRAMEBUFFER, t->fbo);
     glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, out);
     bind_fb(0);
     g_st.readbacks++;
@@ -2043,7 +2519,11 @@ void rt_gpu_transfer_begin(uint32_t src, uint32_t spitch, int sx, int sy, uint32
         GLuint snap = snapshot(s, stx, sty, w, h); /* source and destination may overlap */
         if (!snap) return;
         Target *dt = &g_targets[d];
-        copy_tex(snap, 0, 0, 0, dt->tex, dtx, dty, imin(w, dt->w - dtx), imin(h, dt->h - dty));
+        if (dt->k != 1.0f) {
+            GLuint from = 0;
+            for (int i = 0; i < g_nsnaps; i++) if (g_snaps[i].tex == snap) from = g_snaps[i].fbo;
+            blit_scaled(from, 0, 0, dt, dtx, dty, w, h, 0);
+        } else copy_tex(snap, 0, 0, 0, dt->tex, dtx, dty, imin(w, dt->w - dtx), imin(h, dt->h - dty));
         mark_written(dt, dtx, dty, dtx + w, dty + h);
         g_xfer_gpu = 1;
         g_st.gpu_copies++;
@@ -2057,7 +2537,7 @@ static void memory_written(uint32_t dst, uint32_t dpitch, int dx, int dy, int w,
     int tx = 0, ty = 0, d = target_for_rect(dst, dpitch, bpp, dx, dy, w, h, 0, &tx, &ty);
     if (d < 0) return;
     Target *t = &g_targets[d];
-    upload_rect(t->tex, tx, ty, w, h, t->addr + (uint32_t)ty * t->pitch + (uint32_t)tx * (uint32_t)t->bpp, t->pitch, t->fmt);
+    upload_target(t, tx, ty, w, h, t->addr + (uint32_t)ty * t->pitch + (uint32_t)tx * (uint32_t)t->bpp, t->pitch, t->fmt);
     mark_written(t, tx, ty, tx + w, ty + h);
     t->mem_hash = display_hash(t);
 }
@@ -2168,7 +2648,7 @@ static void present_impl(uint32_t addr, uint32_t stride, uint32_t fmt, int skip)
             uint64_t h = display_hash(tg);
             if (h != tg->mem_hash) {
                 tg->mem_hash = h;
-                upload_rect(tg->tex, 0, 0, imin(DISP_W, tg->w), imin(DISP_H, tg->h), tg->addr, tg->pitch, tg->fmt);
+                upload_target(tg, 0, 0, imin(DISP_W, tg->w), imin(DISP_H, tg->h), tg->addr, tg->pitch, tg->fmt);
                 tg->version++;
             }
         }
@@ -2198,6 +2678,8 @@ static void present_impl(uint32_t addr, uint32_t stride, uint32_t fmt, int skip)
     }
 done:
     for (int i = 0; i < g_nsnaps; i++) g_snaps[i].busy = 0;
+    follow_resolution();
+    hd_take();
     ar_next_frame();
     g_frame++;
     g_st.frames++;
@@ -2295,7 +2777,7 @@ int bifrost_ge_threaded(void) {
         g_threaded = g_on && e && atoi(e) > 0;
         if (g_threaded) {
             SDL_GL_MakeCurrent(g_win, NULL);
-            { PxWindow pw = { g_present, rt_gpu_opt.nearest ? g_point : g_linear, g_point, p_src, p_size, rt_gpu_opt.vsync ? 1 : 0 };
+            { PxWindow pw = { g_present, rt_gpu_opt.nearest ? g_point : g_linear, g_point, g_linear, p_src, p_size, rt_gpu_opt.vsync ? 1 : 0 };
               const char *gt = getenv("BIFROST_GL_THREAD"); if (gt && atoi(gt) > 0 && !px_start(g_win, g_ctx, &pw)) SDL_GL_MakeCurrent(g_win, g_ctx); }
             if (pthread_create(&g_worker, NULL, ge_worker, NULL) != 0) { SDL_GL_MakeCurrent(g_win, g_ctx); g_threaded = 0; }
             else printf("[gpu] display lists run on a thread of their own\n");
@@ -2360,7 +2842,7 @@ void bifrost_ge_frame_end(uint64_t frame) {
 void bifrost_effective_gpu(FILE *f) {
     fprintf(f, "gpu_renderer=%d\nge_thread=%d\ngl_thread=%d\npresent_thread=%d\nmultitex=%d\nhw_transform=%d\nosd=%d\n", g_on, g_threaded > 0, px_on,
             px_presenting(), g_mt, g_prog_hw && !(getenv("BIFROST_HW") && getenv("BIFROST_HW")[0] == '0'),
-            px_presenting() && getenv("BIFROST_OSD") && atoi(getenv("BIFROST_OSD")) > 0);
+            px_presenting() && bifrost_osd_on);
 }
 static void ge_call(void (*fn)(void *), void *arg) {
     ge_push((GeJob){ .kind = JOB_CALL, .fn = fn, .arg = arg });
@@ -2398,6 +2880,7 @@ void rt_gpu_report(void) {
     if (!g_on) return;
     if (g_threaded > 0) printf("[gpu] game thread waited for the drawing %llu times, %.1f s in all\n", g_waits, g_wait_us / 1e6);
     if (g_threaded > 0) printf("[gpu] sceGeListSync: waited %llu times (%.1f s), %llu asked while drawing\n", g_lwaits, g_lwait_us / 1e6, g_lpeeks);
+    if (bifrost_hd_found) printf("[gpu] %u textures taken from the pack\n", hd_count);
     printf("[gpu] GLES %llu frames: %llu draws (%llu merged into the one before, %llu GL draws), %llu vertices, %llu texture uploads (%.1f MB)\n",
            (unsigned long long)g_st.frames, (unsigned long long)g_st.draws, (unsigned long long)g_st.merged, (unsigned long long)g_st.gl_draws,
            (unsigned long long)g_st.verts, (unsigned long long)g_st.uploads, g_st.upload_bytes / 1048576.0);
@@ -2411,7 +2894,7 @@ void rt_gpu_report(void) {
     double fr = (double)(g_st.frames ? g_st.frames : 1);
     printf("[gpu] hardware transform: %llu draws (%llu vertices) in %llu GL draws\n", (unsigned long long)g_st.hw_draws,
            (unsigned long long)g_st.hw_verts, (unsigned long long)g_st.hw_batches);
-    printf("[gpu] %llu shader programs built in %.1f s, %llu of them from the cache\n", (unsigned long long)g_links, g_link_ns / 1e9, (unsigned long long)g_links_cached);
+    printf("[gpu] %llu shader programs built in %.1f s, %llu of them from the cache, %llu built while playing\n", (unsigned long long)g_links, g_link_ns / 1e9, (unsigned long long)g_links_cached, (unsigned long long)g_links_later);
     printf("[gpu] %llu specialised shader programs, %llu frames not drawn (frame skipping), %llu effect draws left out\n",
            (unsigned long long)g_st.programs, (unsigned long long)g_st.skipped, (unsigned long long)g_st.fx_skipped);
     printf("[gpu] hardware transform: %llu draws reused the parameters of the draw before\n", (unsigned long long)g_st.par_reused);

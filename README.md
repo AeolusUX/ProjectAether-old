@@ -4,7 +4,7 @@
 
 # Project Aether
 
-A native ARM64 port of *God of War: Chains of Olympus* (PSP) for the R36S handheld. It runs the game as a recompiled native program instead of through a PSP emulator, and draws with OpenGL ES on the Mali-G31.
+A native ARM64 port of *God of War: Chains of Olympus* (PSP) for the R36S and similar handhelds. It runs the game as a recompiled native program instead of through a PSP emulator, and draws with OpenGL ES.
 
 > **Not an official PortMaster port.** Project Aether is independent. It is not affiliated with, endorsed by, or distributed through PortMaster. It uses PortMaster's launcher conventions and controller mapping (`control.txt`) to start from the handheld's **Ports** menu. Please report problems in [this repository's issue tracker](../../issues).
 
@@ -12,17 +12,19 @@ A native ARM64 port of *God of War: Chains of Olympus* (PSP) for the R36S handhe
 
 **Playable, still in development.** The game starts from the Ports menu and runs through the menus, the opening movie and the first fights, with sound and controls. Later levels have not been tested.
 
-The port installs from your own ISO: the first launch builds the game on the handheld, which takes about 5 minutes. It contains no game files or game code. There is no download yet, so you need to [build the package](#building) yourself.
+The port installs from your own ISO: the first launch builds the game on the handheld, which takes 3 to 5 minutes. It contains no game files or game code. There is no download yet, so you need to [build the package](#building) yourself.
 
 | Tested with | |
 |---|---|
-| Handheld | R36S (RK3326, Mali-G31) |
-| System | dArkOS4Clone, on both the 4.4 and the 5.10 kernel |
+| Handhelds | R36S (RK3326, Mali-G31, 640x480) and AISLPC AIS (RK3562, Mali-G52, 1024x768) |
+| Systems | dArkOS4Clone on the R36S, with the 4.4 and the 5.10 kernel; dArkOS on the AIS, with the 5.10 kernel |
 | Game | Chains of Olympus, US version (`UCUS98653`) |
 
 ### Speed
 
-The same recorded session on each kernel, one run each, measured on 2026-12-13, before the steady frame rate in heavy fights was added:
+On the AIS, the opening fights hold 30 fps at 480x272, 640x363 and 1024x580, and run at about 20 fps at 1280x725 (one run each, 2026-12-14).
+
+On the R36S, the same recorded session on each kernel, one run each, measured on 2026-12-13, before the steady frame rate in heavy fights was added:
 
 | | 4.4 kernel | 5.10 kernel |
 |---|---|---|
@@ -35,27 +37,59 @@ The game itself runs at about 97 to 100% of its normal speed. When a scene is to
 
 - Transform, skinning and lighting on the graphics chip
 - Drawing spread over several CPU threads
-- Compiled shaders saved between launches, so only the first run pauses to build them
+- Shaders built in the background and saved between launches
 - Installing from an ISO on the first launch, with a progress screen
 - Sound that stretches instead of crackling when a scene runs slow
-- An on-screen frame rate and game speed display
+- An optional on-screen frame rate and game speed display
+- A settings menu in the game
+- Resolutions from 480x272 to 1280x725
+- HD texture packs made for PPSSPP
 
 ### Known limits
 
-- Heavy fights run at 20 fps.
-- The first-launch install has only been tested on one handheld, with the 4.4 kernel.
+- Heavy fights run at 20 fps on the R36S.
+- The first-launch install has been tested on the R36S with the 4.4 kernel and on the AIS.
 - Cloth on characters can occasionally flicker.
 - Saving and loading work in a test that triggers the game's own save, but have not been checked at a real save point.
 
 ## Controls
 
-The launcher uses PortMaster's controller mapping. Hold **Select + Start** for 2 seconds to quit.
+The buttons follow the PlayStation layout by position, whatever letters are printed on them. The launcher finds the controller with PortMaster's mapping.
+
+| Button | Game |
+|---|---|
+| Bottom, right, left, top | Cross, Circle, Square, Triangle |
+| L1, R1 | L, R |
+| L1 + R1 + left stick | Roll |
+| **FN**, or **L2 + R2** together | Open or close the settings menu |
+| **Select + Start** | Close the game |
 
 ## Installing
 
 1. Copy `Aether Chains of Olympus.sh` and the `aether-coo` folder from the package into the handheld's `ports` folder.
 2. Put your own *Chains of Olympus* ISO (US version, `UCUS98653`) in `ports/aether-coo/gamedata`. CSO files do not work.
 3. Plug in the charger and start the game from the **Ports** menu. The first launch takes about 5 minutes. If it is stopped, it continues the next time.
+
+### Settings
+
+Press **FN**, or **L2 + R2** together, in the game to open the settings menu. It also shows the battery level and the time, and can quit the game. The game pauses, changes work at once, and they are saved to `ports/aether-coo/settings.txt`. You can also edit that file while the game is closed.
+
+| Setting | Values | Default | What it does |
+|---|---|---|---|
+| `show_fps` | `on`, `off` | `off` | Shows the frame rate and game speed at the top right of the screen |
+| `shadows` | `on`, `off` | `off` | Draws the characters' shadows on the ground |
+| `blur` | `on`, `off` | `on` | The soft blur the game lays over its picture |
+| `smoke` | `full`, `thin` | `thin` | Thin draws less of the thick smoke after the intro, which slows the game down |
+| `resolution` | `480x272`, `640x363`, `1024x580`, `1280x725` | `480x272` | 640x363 draws the game sharper, but slower. 1024x580 and 1280x725 are for handhelds with a larger screen and a faster graphics chip. On the R36S they are too slow to play |
+| `picture` | `sharp`, `smooth` | `sharp` | Smooth softens the pixel edges |
+| `screen` | `original`, `full` | `original` | Full fills the screen and stretches the picture a little |
+| `volume` | `0` to `100` | `100` | The game's volume |
+| `button_cross`, `button_circle`, `button_square`, `button_triangle`, `button_l`, `button_r` | `bottom`, `right`, `left`, `top`, `l1`, `r1`, `l2`, `r2`, `l3`, `r3` | PlayStation layout | Which button of the handheld does what |
+| `right_stick_roll` | `on`, `off` | `off` | Rolls when you push the right stick, as well as with L1 + R1 + left stick |
+
+### HD textures (optional)
+
+Put a PPSSPP texture pack for `UCUS98653` in `ports/aether-coo/textures`: its `textures.ini` and the folders next to it. The game uses it the next time it starts. With nothing in that folder it uses its own textures. The pack needs `hash = quick` and `.png` or `.dds` (DXT5) files. [tools/hdpack](tools/hdpack/hdpack.c) turns a pack into one `.aether` file, which takes less memory and loads faster. Packs are not included.
 
 ## Building
 
@@ -72,6 +106,7 @@ You need a PC with Docker, a gow-psp-recomp checkout and the prebuilt upstream l
 |---|---|
 | `port/` | The installable port: first-launch setup, its screen, the launcher and the packaging script |
 | `runtime/gles/` | The OpenGL ES renderer and the modified runtime |
+| `tools/hdpack/` | Turns a PPSSPP texture pack into one file that loads faster |
 | `docker/arm64-build/` | The ARM64 build for a PC |
 | `scripts/stage5/` | The development launcher, and the replay, speed and comparison tools |
 | `scripts/stage4/` | Checks for the runtime on its own |
@@ -87,7 +122,7 @@ Game images, extracted files, generated game code, saves and device logs are kep
 
 Project Aether builds on [gow-psp-recomp v1.6.0](https://github.com/DrummingBird1/gow-psp-recomp/tree/0eef207548ad1c4c537d79dd8ad0e6de3b6d280b). This project adds the OpenGL ES renderer, changes to the runtime for the R36S, an ARM64 build that runs on a PC, the first-launch install, and the Ports launcher.
 
-The first-launch screen uses the [Russo One](https://fonts.google.com/specimen/Russo+One) font by Jovanny Lemonad (SIL Open Font License, see [port/ui/RussoOne-OFL.txt](port/ui/RussoOne-OFL.txt)) and [stb_truetype](https://github.com/nothings/stb) by Sean Barrett (public domain).
+The first-launch screen uses the [Russo One](https://fonts.google.com/specimen/Russo+One) font by Jovanny Lemonad (SIL Open Font License, see [port/ui/RussoOne-OFL.txt](port/ui/RussoOne-OFL.txt)) and [stb_truetype](https://github.com/nothings/stb) by Sean Barrett (public domain). The frame rate display uses [Roboto](https://github.com/googlefonts/roboto-2) by Google (Apache License 2.0, see [runtime/gles/roboto-LICENSE.txt](runtime/gles/roboto-LICENSE.txt)).
 
 ## License
 

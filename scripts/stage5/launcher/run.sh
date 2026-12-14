@@ -1,5 +1,5 @@
 #!/bin/bash
-# Play Chains of Olympus with the GLES renderer. Hold Select+Start for 2 s to quit.
+# Play Chains of Olympus with the GLES renderer. Select+Start quits.
 # BIFROST_TEST_ARGS: more game arguments, for tests that go through this launcher.
 cd "/home/ark/.local/share/project-bifrost/coo-first-boot.bdG6Ku/live-gles.7nhfzf" || exit 1
 export MESA_SHADER_CACHE_DISABLE=true

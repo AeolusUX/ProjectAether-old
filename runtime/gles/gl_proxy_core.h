@@ -16,3 +16,5 @@ bool px_SDL_GL_MakeCurrent(SDL_Window *w, SDL_GLContext c);
 #define SDL_GL_MakeCurrent px_SDL_GL_MakeCurrent
 bool px_SDL_GL_DestroyContext(SDL_GLContext c);
 #define SDL_GL_DestroyContext px_SDL_GL_DestroyContext
+/* tex gets fmt, w x h, nl levels of bs-byte blocks; data is from malloc and is freed */
+void px_texture_compressed(GLuint tex, GLenum fmt, int w, int h, int nl, int bs, void *data);

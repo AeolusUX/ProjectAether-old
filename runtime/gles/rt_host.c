@@ -26,6 +26,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "rt_internal.h"
 #include "rt_audio.h"
@@ -35,6 +37,7 @@
 #include "rt_gpu.h"
 void rt_gpu_gles_prepare_window(void);
 #include "rt_host.h"
+#include "bifrost_menu.h"
 #include "rt_kernel.h"
 
 #define DISP_W 480
@@ -341,7 +344,6 @@ static int g_anchored;
  * answered the quit question (otherwise it would also reach the menu behind it) */
 static uint32_t g_eat;
 static int g_movie_on, g_skip_req;
-static uint64_t g_quit_hold;  /* when gamepad Back+Start started being held together */
 static uint32_t g_rgba[DISP_W * DISP_H];
 static uint32_t g_shot_addr, g_shot_stride, g_shot_format;
 
@@ -469,11 +471,32 @@ void rt_host_rumble(float strength, int ms) {
     for (int i = 0; i < 8; i++) if (g_pads[i]) SDL_RumbleGamepad(g_pads[i], lo, hi, (Uint32)ms);
 }
 
+/* Some handhelds' mappings give Select the guide button as well, and FN nothing (the AIS). There the buttons
+ * without a name are the FN buttons. */
+static uint32_t g_pad_fn[8];
+static void find_fn(int i) {
+    uint32_t named = 0;
+    int n = 0, back = -1, guide = -2;
+    g_pad_fn[i] = 0;
+    SDL_GamepadBinding **b = g_pads[i] ? SDL_GetGamepadBindings(g_pads[i], &n) : NULL;
+    for (int k = 0; b && k < n; k++) {
+        if (b[k]->input_type != SDL_GAMEPAD_BINDTYPE_BUTTON || b[k]->input.button < 0 || b[k]->input.button > 31) continue;
+        named |= 1u << b[k]->input.button;
+        if (b[k]->output_type != SDL_GAMEPAD_BINDTYPE_BUTTON) continue;
+        if (b[k]->output.button == SDL_GAMEPAD_BUTTON_BACK) back = b[k]->input.button;
+        if (b[k]->output.button == SDL_GAMEPAD_BUTTON_GUIDE) guide = b[k]->input.button;
+    }
+    SDL_free(b);
+    if (back != guide) return;
+    const int all = SDL_GetNumJoystickButtons(SDL_GetGamepadJoystick(g_pads[i]));
+    for (int k = 0; k < all && k < 32; k++) if (!(named >> k & 1)) g_pad_fn[i] |= 1u << k;
+}
 static void open_pad(SDL_JoystickID id) {
     for (int i = 0; i < 8; i++)
         if (!g_pads[i]) {
             g_pads[i] = SDL_OpenGamepad(id);
             if (g_pads[i]) printf("[host] gamepad connected: %s\n", SDL_GetGamepadName(g_pads[i]));
+            find_fn(i);
             return;
         }
 }
@@ -605,6 +628,288 @@ static int confirm_quit(void) {
     return answer;
 }
 
+/* --- settings ------------------------------------------------------------------------
+ * BIFROST_SETTINGS: a text file of name=value lines, read at the start; the menu changes it.
+ * BIFROST_OSD=1 or 0 decides about the frame rate display whatever the file says (tests). Without a
+ * settings file the game is as it was made: shadows on, the --controls buttons. */
+static int s_fps, s_shadows = 1, s_blur = 1, s_smoke, s_res, s_smooth, s_full, s_volume = 10, s_roll;
+enum { NBTN = 6 };
+static int s_btn[NBTN];
+static const char *const o_onoff[] = { "off", "on" }, *const o_picture[] = { "sharp", "smooth" }, *const o_screen[] = { "original", "full" }, *const o_smoke[] = { "full", "thin" }, *const o_res[] = { "480x272", "640x363", "1024x580", "1280x725" },
+    *const o_volume[] = { "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100" },
+    *const o_btn[] = { "bottom", "right", "left", "top", "l1", "r1", "l2", "r2", "l3", "r3" };
+static int g_btn_pad[10];  /* the gamepad button behind each o_btn: the face buttons are where --controls has Cross, Circle, Square, Triangle */
+static const struct { const char *name, *label, *about; int *value; const char *const *opt; int nopt; } k_settings[] = {
+    { "show_fps", "Show FPS and game speed", "Frame rate and game speed at the top right of the screen: on or off", &s_fps, o_onoff, 2 },
+    { "shadows", "Shadows", "The shadows of characters on the ground: on or off", &s_shadows, o_onoff, 2 },
+    { "blur", "Blur", "The soft blur the game lays over its picture: on or off", &s_blur, o_onoff, 2 },
+    { "smoke", "Thick smoke", "thin: less of the thick smoke, where it slows the game down. full: all of it", &s_smoke, o_smoke, 2 },
+    { "resolution", "Resolution", "480x272: the PSP's own. Higher: smoother edges, but much slower", &s_res, o_res, 4 },
+    { "picture", "Picture", "sharp, or smooth: softer pixel edges", &s_smooth, o_picture, 2 },
+    { "screen", "Screen", "original: the PSP's shape, with black bars. full: fills the screen, a little stretched", &s_full, o_screen, 2 },
+    { "volume", "Volume", "The game's volume: 0 to 100", &s_volume, o_volume, 11 },
+    { "right_stick_roll", "Roll with the right stick", "Roll by pushing the right stick, as well as with L1 + R1 + left stick: on or off", &s_roll, o_onoff, 2 },
+#define BTN(i, n, l) { "button_" n, l, "The button for " l ": bottom, right, left, top, l1, r1, l2, r2, l3 or r3", &s_btn[i], o_btn, 10 }
+    BTN(0, "cross", "Cross"), BTN(1, "circle", "Circle"), BTN(2, "square", "Square"), BTN(3, "triangle", "Triangle"), BTN(4, "l", "L"), BTN(5, "r", "R"),
+};
+enum { NSET = sizeof(k_settings) / sizeof(k_settings[0]), NMAIN = NSET - NBTN };
+static int g_btn_set;  /* the buttons come from the settings */
+static void apply_settings(void) {
+    extern volatile int bifrost_shadows, bifrost_smooth, bifrost_full, bifrost_res_w, bifrost_fx_off, bifrost_smoke;
+    void bifrost_set_volume(int percent);
+    bifrost_osd_on = s_fps;
+    bifrost_shadows = s_shadows;
+    bifrost_smooth = s_smooth;
+    bifrost_fx_off = !s_blur;
+    bifrost_smoke = s_smoke;
+    bifrost_res_w = (const int[]){ 480, 640, 1024, 1280 }[s_res & 3];
+    bifrost_full = s_full;
+    bifrost_set_volume(s_volume * 10);
+    g_o.no_stick_evade = !s_roll;
+    for (int i = 0; g_btn_set && i < NBTN; i++) { g_bind[4 + i].np = 1; g_bind[4 + i].p[0] = g_btn_pad[s_btn[i]]; }
+}
+/* which setting a line of the file is, its value in *v; -1: none */
+static int setting_line(const char *line, int *v) {
+    char s[128];
+    int n = 0;
+    for (; *line && n < 127; line++) if (!strchr(" \t\r\n", *line)) s[n++] = (char)SDL_tolower((unsigned char)*line);
+    s[n] = 0;
+    char *eq = strchr(s, '=');
+    if (s[0] == '#' || !eq) return -1;
+    *eq++ = 0;
+    for (int i = 0; i < NSET; i++) {
+        if (strcmp(s, k_settings[i].name)) continue;
+        *v = -1;
+        for (int k = 0; k < k_settings[i].nopt; k++) if (!strcmp(eq, k_settings[i].opt[k])) *v = k;
+        if (k_settings[i].opt == o_onoff && *v < 0) *v = !strcmp(eq, "1") || !strcmp(eq, "yes") || !strcmp(eq, "true");
+        if (k_settings[i].opt == o_volume && *v < 0 && *eq >= '0' && *eq <= '9') { *v = (atoi(eq) + 5) / 10; if (*v > 10) *v = 10; }
+        return i;
+    }
+    return -1;
+}
+static void load_settings(void) {
+    static const int more[6] = { SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, PAD_LT, PAD_RT, SDL_GAMEPAD_BUTTON_LEFT_STICK, SDL_GAMEPAD_BUTTON_RIGHT_STICK };
+    const char *path = getenv("BIFROST_SETTINGS"), *osd = getenv("BIFROST_OSD");
+    FILE *f = path ? fopen(path, "r") : NULL;
+    for (int i = 0; i < 4; i++) g_btn_pad[i] = g_bind[4 + i].np ? g_bind[4 + i].p[0] : SDL_GAMEPAD_BUTTON_SOUTH + i;
+    for (int i = 0; i < 6; i++) g_btn_pad[4 + i] = more[i];
+    for (int i = 0; i < NBTN; i++) s_btn[i] = i;
+    s_roll = !path && !g_o.no_stick_evade;
+    if (path) { s_shadows = 0; s_smoke = 1; }
+    if (f) {
+        char line[512];
+        int v, i;
+        while (fgets(line, sizeof(line), f)) {
+            if ((i = setting_line(line, &v)) < 0) continue;
+            if (v < 0) { fprintf(stderr, "[host] settings: %s has an unknown value\n", k_settings[i].name); continue; }
+            *k_settings[i].value = v;
+            if (i >= NMAIN) g_btn_set = 1;
+        }
+        fclose(f);
+    }
+    if (osd && *osd) s_fps = atoi(osd) > 0;
+    apply_settings();
+}
+/* writes the settings in `changed` (a bit each) into the file; its other lines stay as they are */
+static void save_settings(unsigned changed) {
+    const char *path = getenv("BIFROST_SETTINGS");
+    if (!path || !changed) return;
+    char tmp[600], line[512];
+    snprintf(tmp, sizeof(tmp), "%.590s.new", path);
+    FILE *in = fopen(path, "r"), *out = fopen(tmp, "w");
+    if (!out) { if (in) fclose(in); fprintf(stderr, "[host] the settings could not be saved\n"); return; }
+    unsigned left = changed;
+    int v, i, ended = 1;
+    while (in && fgets(line, sizeof(line), in)) {
+        if ((i = setting_line(line, &v)) >= 0 && (changed >> i & 1)) {
+            fprintf(out, "%s=%s\n", k_settings[i].name, k_settings[i].opt[*k_settings[i].value]);
+            left &= ~(1u << i);
+            ended = 1;
+        } else {
+            fputs(line, out);
+            ended = strchr(line, '\n') != NULL;
+        }
+    }
+    if (!ended) fputc('\n', out);
+    for (i = 0; i < NSET; i++)
+        if (left >> i & 1) fprintf(out, "\n# %s\n%s=%s\n", k_settings[i].about, k_settings[i].name, k_settings[i].opt[*k_settings[i].value]);
+    if (in) fclose(in);
+    int ok = fflush(out) == 0 && fsync(fileno(out)) == 0;
+    ok &= fclose(out) == 0;
+    if (!ok || rename(tmp, path) != 0) { remove(tmp); fprintf(stderr, "[host] the settings could not be saved\n"); return; }
+    printf("[host] settings saved\n");
+}
+
+static int quit_pressed(void) {  /* Back + Start on a gamepad */
+    for (int i = 0; i < 8; i++)
+        if (g_pads[i] && pad_down(g_pads[i], SDL_GAMEPAD_BUTTON_BACK) && pad_down(g_pads[i], SDL_GAMEPAD_BUTTON_START)) return 1;
+    return 0;
+}
+/* Opens and closes the settings menu: both triggers together, or a tap of the guide (FN) button. The tap counts at
+ * the release, and only within 0.5 s: the system uses FN, held, with other buttons (brightness). */
+static int menu_pressed(void) {
+    static int both, fn;
+    static uint64_t fn_t;
+    int b = 0, f = 0;
+    for (int i = 0; i < 8; i++) if (g_pads[i]) {
+        b |= pad_down(g_pads[i], PAD_LT) && pad_down(g_pads[i], PAD_RT);
+        f |= SDL_GetGamepadButton(g_pads[i], SDL_GAMEPAD_BUTTON_GUIDE) && !SDL_GetGamepadButton(g_pads[i], SDL_GAMEPAD_BUTTON_BACK);
+        for (int k = 0; k < 32 && g_pad_fn[i] >> k; k++) if (g_pad_fn[i] >> k & 1) f |= SDL_GetJoystickButton(SDL_GetGamepadJoystick(g_pads[i]), k);
+    }
+    int hit = (b && !both) || (fn && !f && now_us() - fn_t < 500000);
+    if (f && !fn) fn_t = now_us();
+    both = b;
+    fn = f;
+    return hit;
+}
+
+/* "Battery 87%", with a + while it charges; empty when the system does not say */
+static void battery_text(char *o, size_t n) {
+    int count = 0, percent;
+    char path[300], s[32] = "";
+    *o = 0;
+    char **d = SDL_GlobDirectory("/sys/class/power_supply", "*", 0, &count);
+    for (int i = 0; d && i < count && !*o; i++) {
+        snprintf(path, sizeof(path), "/sys/class/power_supply/%.100s/capacity", d[i]);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        if (fscanf(f, "%d", &percent) == 1 && percent > 0) {  /* 0: a battery that does not tell (the AIS) */
+            snprintf(path, sizeof(path), "/sys/class/power_supply/%.100s/status", d[i]);
+            FILE *g = fopen(path, "r");
+            if (g) { if (fscanf(g, "%31s", s) != 1) s[0] = 0; fclose(g); }
+            snprintf(o, n, "Battery %d%%%s", percent, !strcmp(s, "Charging") ? " +" : "");
+        }
+        fclose(f);
+    }
+    SDL_free(d);
+}
+
+/* The settings menu. The game and its sound stand still meanwhile: this runs on the game's own thread. */
+enum { P_MAIN, P_BUTTONS, P_QUIT };
+static void menu_page(BifrostMenu *m, int page, int wait) {
+    m->rows = 0;
+#define ROW(l, v) (snprintf(m->row[m->rows].label, sizeof(m->row[0].label), "%s", l), snprintf(m->row[m->rows].value, sizeof(m->row[0].value), "%s", v), m->rows++)
+    snprintf(m->title, sizeof(m->title), "%s", page == P_MAIN ? "Settings" : page == P_BUTTONS ? "Buttons" : "Quit the game?");
+    snprintf(m->hint, sizeof(m->hint), "%s", page == P_QUIT ? "Progress since your last save will be lost." : wait >= 0 ? "Press the new button. FN: cancel" :
+             page == P_BUTTONS ? "X: change     O: back" : "X or Left / Right: change     O: back to the game");
+    for (int i = page == P_MAIN ? 0 : page == P_BUTTONS ? NMAIN : NSET; i < (page == P_MAIN ? NMAIN : NSET); i++) {
+        char v[20];
+        snprintf(v, sizeof(v), "%s%s", k_settings[i].opt[*k_settings[i].value], k_settings[i].opt == o_volume ? "%" : k_settings[i].opt != o_res ? "" : s_res ? " sharper" : " native");
+        v[0] = (char)SDL_toupper(v[0]);
+        ROW(k_settings[i].label, i - NMAIN == wait && wait >= 0 ? "..." : v);
+    }
+    if (page == P_MAIN) { ROW("Buttons", ">"); ROW("Quit game", ">"); ROW("Back to the game", ""); }
+    if (page == P_BUTTONS) { ROW("Back to the normal buttons", ""); ROW("Back", ""); }
+    if (page == P_QUIT) { ROW("Keep playing", ""); ROW("Quit", ""); }
+    if (m->sel >= m->rows) m->sel = 0;
+    time_t t = time(NULL);
+    struct tm tm;
+    if (localtime_r(&t, &tm)) strftime(m->clock, sizeof(m->clock), "%H:%M", &tm);
+    battery_text(m->battery, sizeof(m->battery));
+#undef ROW
+}
+/* action i gets button b (o_btn); the action that had it gets the old one */
+static unsigned menu_bind(int i, int b) {
+    for (int k = 0; k < NBTN; k++) if (k != i && s_btn[k] == b) s_btn[k] = s_btn[i];
+    s_btn[i] = b;
+    g_btn_set = 1;
+    return ((1u << NBTN) - 1) << NMAIN;
+}
+static void settings_menu(void) {
+    BifrostMenu m = { .open = 1 };
+    int page = P_MAIN, wait = -1, stick = 0, trig = 3;  /* wait: the action whose new button is asked for */
+    menu_page(&m, page, wait);
+    if (!bifrost_menu_show(&m)) return;
+    printf("[host] settings menu opened\n");
+    rt_audio_pause(1);
+    unsigned changed = 0;
+    uint64_t drawn = now_us();
+    while (m.open && !g_quit) {
+        int dirty = now_us() - drawn > 10000000;  /* the clock */
+        SDL_Event e;
+        if (SDL_WaitEventTimeout(&e, 50)) do {
+            int move = 0, side = 0, yes = 0, back = 0;
+            if (e.type == SDL_EVENT_QUIT) g_quit = 1;
+            else if (e.type == SDL_EVENT_GAMEPAD_ADDED) open_pad(e.gdevice.which);
+            else if (e.type == SDL_EVENT_GAMEPAD_REMOVED) close_pad(e.gdevice.which);
+            else if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                const int b = e.gbutton.button;
+                if (wait >= 0) {
+                    for (int i = 0; i < 10; i++) if (b == g_btn_pad[i]) { changed |= menu_bind(wait, i); apply_settings(); wait = -1; break; }
+                    if (b == SDL_GAMEPAD_BUTTON_GUIDE) wait = -1;
+                    dirty = 1;
+                    continue;
+                }
+                /* always the same buttons here, whatever the player gave the game */
+                move = b == SDL_GAMEPAD_BUTTON_DPAD_UP ? -1 : b == SDL_GAMEPAD_BUTTON_DPAD_DOWN;
+                side = b == SDL_GAMEPAD_BUTTON_DPAD_LEFT ? -1 : b == SDL_GAMEPAD_BUTTON_DPAD_RIGHT;
+                yes = b == g_btn_pad[0];
+                back = b == g_btn_pad[1];
+            } else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat) {
+                const int k = e.key.scancode;
+                move = k == SDL_SCANCODE_UP ? -1 : k == SDL_SCANCODE_DOWN;
+                side = k == SDL_SCANCODE_LEFT ? -1 : k == SDL_SCANCODE_RIGHT;
+                yes = k == SDL_SCANCODE_RETURN || k == SDL_SCANCODE_Z;
+                back = k == SDL_SCANCODE_ESCAPE || k == SDL_SCANCODE_X;
+                if (wait >= 0) { if (back) wait = -1; dirty = 1; continue; }
+            }
+            if (move) { m.sel = (m.sel + move + m.rows) % m.rows; dirty = 1; }
+            if (back) {
+                if (page == P_MAIN) m.open = 0;
+                else { m.sel = page == P_BUTTONS ? NMAIN : NMAIN + 1; page = P_MAIN; }
+                dirty = 1;
+            } else if (page == P_MAIN && m.sel < NMAIN && (yes || side)) {
+                int *v = k_settings[m.sel].value, n = k_settings[m.sel].nopt;
+                int to = *v + (side ? side : 1);
+                if (side && n > 2) to = to < 0 ? 0 : to >= n ? n - 1 : to;  /* a scale ends; the rest goes round */
+                *v = (to + n) % n;
+                changed |= 1u << m.sel;
+                apply_settings();
+                dirty = 1;
+            } else if (yes) {
+                dirty = 1;
+                if (page == P_MAIN) {
+                    if (m.sel == NMAIN) { page = P_BUTTONS; m.sel = 0; }
+                    else if (m.sel == NMAIN + 1) { page = P_QUIT; m.sel = 0; }
+                    else m.open = 0;
+                } else if (page == P_BUTTONS) {
+                    if (m.sel < NBTN) wait = m.sel;
+                    else if (m.sel == NBTN) { for (int i = 0; i < NBTN; i++) changed |= menu_bind(i, i); apply_settings(); }
+                    else { page = P_MAIN; m.sel = NMAIN; }
+                } else if (m.sel == 1) { printf("[host] quit from the menu\n"); g_quit = 1; }
+                else m.open = 0;
+            }
+        } while (m.open && !g_quit && SDL_PollEvent(&e));
+        int y = 0, tr = 0;
+        for (int i = 0; i < 8; i++) if (g_pads[i]) {
+            int a = SDL_GetGamepadAxis(g_pads[i], SDL_GAMEPAD_AXIS_LEFTY);
+            if (abs(a) > abs(y)) y = a;
+            tr |= pad_down(g_pads[i], PAD_LT) | pad_down(g_pads[i], PAD_RT) << 1;
+        }
+        int dir = y > 20000 ? 1 : y < -20000 ? -1 : abs(y) < 10000 ? 0 : stick;
+        if (dir && dir != stick && wait < 0) { m.sel = (m.sel + dir + m.rows) % m.rows; dirty = 1; }
+        stick = dir;
+        if (wait >= 0 && (tr & ~trig)) {  /* L2 and R2 are axes: no button events */
+            changed |= menu_bind(wait, tr & ~trig & 1 ? 6 : 7);
+            apply_settings();
+            wait = -1;
+            dirty = 1;
+        }
+        trig = tr;
+        if (menu_pressed() && wait < 0) m.open = 0;  /* again: closes it */
+        if (quit_pressed()) { printf("[host] Back+Start: quitting\n"); g_quit = 1; }
+        if (dirty && m.open) { menu_page(&m, page, wait); bifrost_menu_show(&m); drawn = now_us(); }
+    }
+    m.open = 0;
+    bifrost_menu_show(&m);
+    save_settings(changed);
+    g_eat = 0xFFFFFFFFu;  /* whatever is held when it closes waits for its release */
+    g_anchored = 0;       /* the wall clock went on without the game */
+    bifrost_was_paused = 1;
+    rt_audio_pause(0);
+    printf("[host] settings menu closed\n");
+}
+
 static void pump(void) {
     SDL_Event e;
     int ask = 0;
@@ -641,18 +946,21 @@ static void pump(void) {
             if (pb & (PSP_START | PSP_CROSS)) movie_skip_press(pb);
             break;
         }
+        case SDL_EVENT_JOYSTICK_BUTTON_DOWN: {  /* which buttons this handheld really has, for the log */
+            static uint64_t seen;
+            const uint64_t bit = 1ull << (e.jbutton.button & 63);
+            if (!(seen & bit)) printf("[host] joystick button b%d pressed for the first time\n", e.jbutton.button);
+            seen |= bit;
+            break;
+        }
         case SDL_EVENT_GAMEPAD_ADDED: open_pad(e.gdevice.which); break;
         case SDL_EVENT_GAMEPAD_REMOVED: close_pad(e.gdevice.which); break;
         default: break;
         }
     }
-    /* gamepad: hold Back + Start for 2 s to quit */
-    int held = 0;
-    for (int i = 0; i < 8; i++)
-        if (g_pads[i] && SDL_GetGamepadButton(g_pads[i], SDL_GAMEPAD_BUTTON_BACK) && SDL_GetGamepadButton(g_pads[i], SDL_GAMEPAD_BUTTON_START)) held = 1;
-    if (!held) g_quit_hold = 0;
-    else if (!g_quit_hold) g_quit_hold = now_us();
-    else if (now_us() - g_quit_hold >= 2000000 && !g_quit) { printf("[host] Back+Start held: quitting\n"); g_quit = 1; }
+    /* gamepad: Back + Start together quit */
+    if (!g_quit && quit_pressed()) { printf("[host] Back+Start: quitting\n"); g_quit = 1; }
+    if (menu_pressed() && !g_quit) settings_menu();
     if (ask && !g_quit && confirm_quit()) g_quit = 1;
     update_cursor();
     g_last_pump = now_us();
@@ -679,6 +987,7 @@ int rt_host_init(const HostOptions *o) {
         return 1;
     }
     if (g_o.controls) load_controls(g_o.controls);
+    load_settings();
     SDL_SetHint(SDL_HINT_APP_NAME, "God of War PSP native port");
     SDL_SetHint(SDL_HINT_WINDOWS_CLOSE_ON_ALT_F4, "1");  /* Alt+F4 closes the window, as in any Windows program */
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) { fprintf(stderr, "[host] SDL_Init: %s\n", SDL_GetError()); return 0; }

@@ -1643,6 +1643,35 @@ static int pages_written_since(uint32_t lo, uint32_t hi, uint32_t stamp) {
 static uint32_t *g_decode;
 static size_t g_decode_cap;
 
+/* The name texture packs for PPSSPP give a texture: its "quick" hash of the texture's memory */
+static uint32_t pack_hash_run(const uint8_t *p, uint32_t size) {
+    uint32_t check = 0;
+    if (((uintptr_t)p & 15) == 0 && (size & 63) == 0) {
+        typedef uint16_t V8 __attribute__((vector_size(16)));
+        typedef uint32_t V4 __attribute__((vector_size(16)));
+        V8 cur = { 0 }, mul = { 0xC00B, 0x9BD9, 0x4B73, 0xB651, 0x4D9B, 0x4309, 0x0083, 0x0001 };
+        const V8 *q = (const V8 *)p;
+        for (uint32_t i = 0; i < size / 16; i += 4) {
+            cur += q[i] * mul;
+            cur ^= q[i + 1];
+            cur = (V8)((V4)cur + (V4)q[i + 2]);
+            cur ^= q[i + 3] * mul;
+            mul += 0x2455;
+        }
+        V4 r = (V4)cur + (V4)mul;
+        check = r[0] + r[1] + r[2] + r[3];
+    } else {
+        for (uint32_t i = 0; i + 8 <= size; i += 8) { check += rd32(p + i); check ^= rd32(p + i + 4); }
+    }
+    return check;
+}
+static uint32_t pack_hash(const uint8_t *p, int bits, int bufw, int w, int h) {
+    if (bufw <= w) return pack_hash_run(p, (uint32_t)(bits * (bufw * h + (w - bufw))) / 8);
+    uint32_t r = 0;
+    for (int y = 0; y < h; y++, p += bits * bufw / 8) r = r * 11 ^ pack_hash_run(p, (uint32_t)(bits * w) / 8);
+    return r;
+}
+
 /* Key of the current texture; decodes and uploads it when the GPU does not have it. The mip
  * levels go along when they form a chain of halving sizes (*levels says how many). */
 static uint64_t gpu_texture(int *levels) {
@@ -1684,6 +1713,15 @@ static uint64_t gpu_texture(int *levels) {
     uint64_t key = id ^ (m->content * 0xC2B2AE3D27D4EB4Full);
     if (!rt_gpu_texture_resident(key)) {
         size_t total = 0;
+        extern int bifrost_hd_found;
+        extern uint32_t bifrost_pack_name;
+        bifrost_pack_name = bifrost_hd_found ? pack_hash(R.tptr[0], bits, R.tbufw[0], w, h) : 0;
+        static int names = -1;
+        if (names < 0) names = getenv("BIFROST_PACK_NAMES") != NULL;
+        if (names) {
+            uint32_t a = (D(GE_CMD_TEXADDR0) & 0xFFFFF0) | ((D(GE_CMD_TEXBUFWIDTH0) << 8) & 0x0F000000);
+            printf("[texname] %08x %08x %dx%d buf %d fmt %d levels %d\n", a, pack_hash(R.tptr[0], bits, R.tbufw[0], w, h), w, h, R.tbufw[0], R.tfmt, nl);
+        }
         for (int l = 0; l < nl; l++) total += (size_t)R.tw[l] * R.th[l];
         grow((void **)&g_decode, &g_decode_cap, total, sizeof(uint32_t));
         const uint8_t *saved = R.clut;
@@ -2266,6 +2304,46 @@ static void gpu_hw_prim(const VFmt *f, uint32_t prim, uint32_t count, const uint
     gpu_hw_submit(f, vbase + (size_t)lo * f->size, nv, n);
 }
 
+/* The smoke of the game's opening lies up to 57 screens deep in front of the camera, which the GPU cannot
+ * draw in time. Of a draw with much of it, the first 24 puffs stay and one in 6 of the others: few puffs, as
+ * everywhere else in the game, are not touched, and nothing jumps when their number passes 24.
+ * 0: all of it. 2: none (BIFROST_SMOKE, for tests). Returns how many indices of g_hidx are left. */
+volatile int bifrost_smoke;
+static uint32_t thin_smoke(const GpuDraw *d, uint32_t n) {
+    static int env = -2;
+    if (env == -2) { const char *e = getenv("BIFROST_SMOKE"); env = e ? atoi(e) : -1; }
+    const int how = env >= 0 ? env : bifrost_smoke;
+    if (!how || n <= 24 * 6 || n % 6 || !d->blend || d->zwrite || !d->textured || d->tex_target || R.tfmt != 5 || R.tw[0] != 64 || R.th[0] != 64) return n;
+    if (pack_hash(R.tptr[0], 8, R.tbufw[0], 64, 64) != 0xAE67F9A3u) return n;
+    if (how == 2) return 0;
+    uint32_t o = 24 * 6;
+    for (uint32_t i = 24; i < n / 6; i += 6, o += 6) memmove(g_hidx + o, g_hidx + i * 6, 6 * sizeof(uint32_t));
+    return o;
+}
+
+/* BIFROST_BLENDLOG=FROM,TO: the see-through draws of those pictures: texture, vertices, screens covered */
+static void hw_blend_log(const GpuDraw *d, const VFmt *f, const uint8_t *first, uint32_t nv, uint32_t n, const float *P) {
+    double area = 0;
+    float al = 0;
+    for (uint32_t i = 0; i + 2 < n; i += 3) {
+        float x[3], y[3];
+        int ok = 1;
+        for (int k = 0; k < 3; k++) {
+            RawV r;
+            decode_vertex(f, first + (size_t)g_hidx[i + k] * f->size, &r);
+            float p[4] = { r.pos[0], r.pos[1], r.pos[2], 1 }, w[4] = { 0, 0, 0, 1 }, c[4] = { 0 };
+            for (int a = 0; a < 3; a++) for (int b = 0; b < 4; b++) w[a] += P[4 * a + b] * p[b];
+            for (int a = 0; a < 4; a++) for (int b = 0; b < 4; b++) c[a] += P[12 + 4 * a + b] * w[b];
+            if (c[3] < 1e-3f) { ok = 0; break; }
+            x[k] = fminf(fmaxf(c[0] / c[3] * P[28] + P[32], 0), 480); y[k] = fminf(fmaxf(c[1] / c[3] * P[29] + P[33], 0), 272);
+            al += (float)(r.color >> 24);
+        }
+        if (ok) area += fabs((double)(x[1] - x[0]) * (y[2] - y[0]) - (double)(x[2] - x[0]) * (y[1] - y[0])) / 2;
+    }
+    printf("[see] %u tex %08x %dx%d f%d blend %d/%d vt %06x nv %u n %u alpha %.0f screens %.2f\n", g_flip, pack_hash(R.tptr[0], tex_bits[R.tfmt], R.tbufw[0], R.tw[0], R.th[0]), R.tw[0], R.th[0], R.tfmt,
+           d->bsrc, d->bdst, D(GE_CMD_VERTEXTYPE), nv, n, n ? al / (float)n : 0, area / (480 * 272));
+}
+
 /* the nv vertices from `first` on and the n indices in g_hidx as one draw; the renderer has them decoded */
 static void gpu_hw_submit(const VFmt *f, const uint8_t *first, uint32_t nv, uint32_t n) {
     static GpuDraw gd;
@@ -2316,6 +2394,11 @@ static void gpu_hw_submit(const VFmt *f, const uint8_t *first, uint32_t nv, uint
     }
     int cull = 0;
     if ((D(GE_CMD_CULLFACEENABLE) & 1) && !R.clear) cull = (D(GE_CMD_CULL) & 1) ? 1 : 2;
+    static int bl = -1, bl_a, bl_b;
+    if (bl < 0) { const char *e = getenv("BIFROST_BLENDLOG"); bl = e && sscanf(e, "%d,%d", &bl_a, &bl_b) == 2; }
+    if (bl && (int)g_flip >= bl_a && (int)g_flip <= bl_b && gd.blend && !gd.zwrite && gd.textured && !gd.tex_target && !f->wt) hw_blend_log(&gd, f, first, nv, n, P);
+    n = thin_smoke(&gd, n);
+    if (!n) return;
     GpuHwSrc src = { f, first };
     rt_gpu_draw_hw(&gd, cull, P, nvec, &src, nv, g_hidx, n);
 }
@@ -2324,6 +2407,18 @@ static void gpu_hw_submit(const VFmt *f, const uint8_t *first, uint32_t nv, uint
 static Vtx *g_vtx;
 static int *g_map;
 static size_t g_vcap, g_mapcap;
+
+/* Without shadows (the settings menu): the game draws each character's outline into small images in a 1024 wide
+ * 16-bit buffer in VRAM, softens them there, and lays them over the floor with the texture matrix. Neither the
+ * images nor the overlays are drawn then, but the images are still cleared: the glow's buffers share their memory,
+ * and the glow would add up from frame to frame. A frame's own pictures are 512 wide. */
+volatile int bifrost_shadows = 1;
+static int is_shadow(void) {
+    if ((D(GE_CMD_FRAMEBUFWIDTH) & 0x7FC) == 1024 && (D(GE_CMD_FRAMEBUFPIXFORMAT) & 3) == 0)
+        return !(D(GE_CMD_CLEARMODE) & 1) && ((D(GE_CMD_TEXTUREMAPENABLE) & 1) || !(D(GE_CMD_VERTEXTYPE) >> 23 & 1));
+    return (D(GE_CMD_TEXMAPMODE) & 3) == 1 && (D(GE_CMD_TEXTUREMAPENABLE) & 1) && !(D(GE_CMD_CLEARMODE) & 1) &&
+           ((D(GE_CMD_TEXBUFWIDTH0) << 8) & 0x0F000000) == VRAM && (D(GE_CMD_TEXBUFWIDTH0) & 0x7FF) == 1024;
+}
 
 void ge_draw_prim(uint32_t op) {
     uint32_t count = op & 0xFFFF, prim = (op >> 16) & 7;
@@ -2335,7 +2430,7 @@ void ge_draw_prim(uint32_t op) {
     const uint8_t *vbase = rt_ptr(ge.vaddr), *ibase = f.idx ? rt_ptr(ge.iaddr) : NULL;
     if (f.idx) ge.iaddr += count * isize;
     else ge.vaddr += count * f.size;
-    if (rt_ge_skip_draw) return;
+    if (rt_ge_skip_draw || (!bifrost_shadows && is_shadow())) return;
     if (f.pos == 0) return;  /* vertices without a position are culled */
     if (prim == 7) prim = 3;
 
@@ -2480,7 +2575,7 @@ uint32_t ge_draw_prims(uint32_t op, uint32_t pc, uint32_t stall) {
     enum { MAX_RUN = 256 };
     uint32_t start[MAX_RUN + 1], m = 0, nv = 0, nidx = 0;
     uint8_t type[MAX_RUN];
-    if (off || rt_ge_skip_draw) { ge_draw_prim(op); return 1; }
+    if (off || rt_ge_skip_draw || (!bifrost_shadows && is_shadow())) { ge_draw_prim(op); return 1; }
     for (uint32_t w = op; m < MAX_RUN;) {
         uint32_t count = w & 0xFFFF, prim = (w >> 16) & 7;
         if (prim == 7) prim = 3;

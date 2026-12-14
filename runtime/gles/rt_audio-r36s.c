@@ -111,6 +111,11 @@ static void SDLCALL stretch_pull(void *u, SDL_AudioStream *st, int more, int tot
     }
     __atomic_add_fetch(&g_stretch_ns, SDL_GetTicksNS() - t, __ATOMIC_RELAXED);
 }
+static float g_gain = 1;  /* the player's volume */
+void bifrost_set_volume(int percent) {
+    g_gain = (float)percent * (float)percent / 10000.0f;  /* squared: closer to how loud it sounds */
+    if (g_stream) SDL_SetAudioStreamGain(g_stream, g_gain);
+}
 static double g_underrun_at[8];  /* game time of the first underruns, for the report */
 
 static int sdl_open(void) {
@@ -122,6 +127,7 @@ static int sdl_open(void) {
     SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, 44100 };
     g_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, g_stretch ? stretch_pull : NULL, NULL);
     if (!g_stream) { fprintf(stderr, "[audio] cannot open the audio device: %s\n", SDL_GetError()); return 0; }
+    SDL_SetAudioStreamGain(g_stream, g_gain);
     SDL_ResumeAudioStreamDevice(g_stream);
     printf("[audio] playing through the default device (44100 Hz stereo, %u ms latency%s)\n", TARGET_FRAMES * 1000 / 44100,
            g_stretch ? ", stretched when the game is slow" : "");
@@ -196,6 +202,7 @@ static int sdl_open(void) { fprintf(stderr, "[audio] this build has no SDL3: no 
 static void sdl_put(const int16_t *s, uint32_t frames) { (void)s; (void)frames; }
 void rt_audio_host_sync(void) {}
 void rt_audio_pause(int on) { (void)on; }
+void bifrost_set_volume(int percent) { (void)percent; }
 static void sdl_close(void) {}
 #endif
 

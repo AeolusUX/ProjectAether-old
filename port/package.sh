@@ -7,9 +7,11 @@ apt-get update >/dev/null
 apt-get install -y --no-install-recommends gcc-14 binutils tcc libc6-dev libstdc++-14-dev libgles-dev python3 >/dev/null
 R=/work/in/.local/share/project-bifrost
 A=/work/pkg/aether-coo; L=/usr/lib/aarch64-linux-gnu; G=/usr/lib/gcc/aarch64-linux-gnu/14
-rm -rf /work/pkg/*; mkdir -p $A/{gamedata,lib,runtime,tools/bin,tools/lib,setup/recomp,setup/include,setup/include-gcc,setup/include-tcc,licenses}
+rm -rf /work/pkg/*; mkdir -p $A/{gamedata,textures,lib,runtime,tools/bin,tools/lib,setup/recomp,setup/include,setup/include-gcc,setup/include-tcc,licenses}
 cp "/work/repo/port/launcher/Aether Chains of Olympus.sh" /work/pkg/
 cp /work/repo/port/launcher/play.sh /work/repo/port/ui/{logo.png,RussoOne-Regular.ttf} $A/
+cp /work/repo/port/launcher/{settings-default,controls}.txt $A/setup/
+cp /work/repo/runtime/gles/roboto-LICENSE.txt $A/licenses/Roboto-Apache-2.0.txt
 cp /work/repo/port/setup/{setup.sh,translate.py,hot-functions.txt} $A/setup/
 cp /work/repo/port/setup/include/*.h $A/setup/include/
 cp /work/upstream/recomp/{allegrex,emitc,pspelf}.py /work/upstream/recomp/runtime_funcs.json $A/setup/recomp/
@@ -51,6 +53,12 @@ cp /work/upstream/LICENSE $A/licenses/gow-psp-recomp-GPL-3.0.txt
 cp /work/repo/port/ui/RussoOne-OFL.txt $A/licenses/
 for p in gcc-14 binutils tcc libc6 libgmp10 libmpfr6 libmpc3 libisl23 libzstd1 zlib1g; do [ -f /usr/share/doc/$p/copyright ] && cp -L /usr/share/doc/$p/copyright $A/licenses/$p.txt; done
 echo "Put your own God of War: Chains of Olympus ISO (US version, UCUS98653) in this folder." >$A/gamedata/README.txt
+cat >$A/textures/README.txt <<'T'
+HD textures (optional). Put a PPSSPP texture pack for UCUS98653 here: its textures.ini and the folders next to it,
+or the whole UCUS98653 folder. The game uses it the next time it starts. Empty this folder to go back to the
+game's own textures. Only packs with .png or .dds (DXT5) files and "hash = quick" work.
+A .aether file made with tools/hdpack from Project Aether's source loads faster and is used first.
+T
 cat $A/setup/{translate.py,hot-functions.txt,UCUS98653.recomp.json,recomp/*,include/*,include-gcc/*,include-tcc/*} $A/tools/bin/{cc1,tcc} | sha256sum | cut -c1-16 >$A/setup/CODE_VERSION
 (cd $A && find . -type f ! -name VERSION | sort | xargs sha256sum | sha256sum | cut -c1-16 >/tmp/v && mv /tmp/v VERSION)
 chmod +x /work/pkg/*.sh $A/*.sh $A/setup/*.sh $A/setup-ui $A/tools/bin/* $A/tools/lib/ld-linux-aarch64.so.1
